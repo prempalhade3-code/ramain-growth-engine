@@ -230,7 +230,9 @@ async def test_webhooks_fail_closed_and_verify_clay_signature(client: httpx.Asyn
         json={"name": "Summit MGA", "website": "https://summitmga.example.com", "industry": "Insurance"},
     )
 
-    # Unconfigured secrets -> 503 fail-closed
+    # Unconfigured secrets -> 503 fail-closed (isolated from local backend/.env)
+    monkeypatch.setattr(get_settings(), "n8n_webhook_secret", "")
+    monkeypatch.setattr(get_settings(), "clay_webhook_secret", "")
     assert (await client.post("/api/v1/webhooks/n8n/callback", json={"action": "check_follow_ups_due"})).status_code == 503
     assert (await client.post(f"/api/v1/webhooks/clay/{team_id}", json={"domain": "summitmga.example.com"})).status_code == 503
 
