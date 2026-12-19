@@ -45,6 +45,7 @@ from app.services.research_intelligence import (
     build_workflow_opportunity,
     compute_research_fit_score,
 )
+from app.services.multi_source_research import run_multi_source_discovery, verify_evidence_across_sources
 from app.services.scoring import recalculate_lead_score
 
 logger = get_logger(__name__)
@@ -900,6 +901,14 @@ async def run_company_research(
             score_result=score_res,
         )
 
+        # Attach multi-source web discovery metadata & cross-source verification
+        if multi_source_summary is not None:
+            profile["multi_source"] = multi_source_summary
+        profile["cross_source_verification"] = verify_evidence_across_sources(
+            list(all_ev),
+            official_domain=company.domain if not (company.domain or "").startswith("unverified:") else None,
+        )
+
         if not company.research_score_override:
             company.research_score = score_res["score"]
             company.research_fit_tier = score_res["fit_tier"]
@@ -1010,7 +1019,56 @@ async def run_company_research(
     job.current_step = "Checking identity & alternative public sources"
     await db.flush()
 
+    multi_source_summary: Optional[Dict[str, Any]] = None
     try:
+        # Multi-source web discovery (honestly reports when no search API key is configured)
+        ms_res = await run_multi_source_discovery(
+            company.name,
+            industry=company.industry or company.insurance_category or "",
+            location=company.location or "",
+            official_domain=company.domain if not (company.domain or "").startswith("unverified:") else None,
+            max_queries=settings.research_max_search_queries,
+            results_per_query=settings.research_max_results_per_query,
+        )
+        for hit in ms_res.results:
+            existing_ms = (
+                await db.execute(
+                    select(CompanySource.id).where(
+                        CompanySource.company_id == company.id,
+                        CompanySource.url == hit.url,
+                    )
+                )
+            ).scalar_one_or_none()
+            if existing_ms is None:
+                db.add(
+                    CompanySource(
+                        team_id=team_id,
+                        company_id=company.id,
+                        source_type=f"web_{hit.category}",
+                        url=hit.url,
+                        title=(hit.title or hit.domain)[:300],
+                        raw_meta={
+                            "provider": hit.provider,
+                            "category": hit.category,
+                            "query": hit.query,
+                            "snippet": hit.snippet[:400],
+                            "published_at": hit.published_at,
+                        },
+                    )
+                )
+        for lim in ms_res.limitations:
+            if lim not in missing_info:
+                missing_info.append(lim)
+        multi_source_summary = {
+            "providers_used": ms_res.providers_used,
+            "queries_run": [{"category": q.category, "query": q.query} for q in ms_res.queries_run],
+            "sources_discovered": len(ms_res.results),
+            "independent_domains": ms_res.independent_domains,
+            "coverage": ms_res.coverage,
+            "errors": ms_res.errors,
+            "limitations": ms_res.limitations,
+        }
+
         # Handle companies without verified websites (NEVER invent domains)
         if not company.website or not company.website.startswith(("http://", "https://")) or company.domain.startswith("unverified:"):
             wd = WikidataAdapter()
@@ -1028,6 +1086,10 @@ async def run_company_research(
                 if dup_dom is None:
                     company.website = resolved["website"]
                     company.domain = resolved["domain"]
+                    company.domain_verification_status = (
+                        "verified" if resolved.get("confidence") == "high" else "probable"
+                    )
+                    company.domain_source = "wikidata"
                 if resolved.get("description") and not company.description:
                     company.description = resolved["description"]
                 if resolved.get("employee_count") and not company.employee_count:
@@ -1101,8 +1163,12 @@ async def run_company_research(
                 logger.warning(f"SEC EDGAR lookup skipped for {company.name}: {exc}")
 
         if not company.website or not company.website.startswith(("http://", "https://")) or company.domain.startswith("unverified:"):
+            from app.integrations.wikidata.adapter import _build_search_variants
+
+            attempted = ", ".join(f'"{v}"' for v in _build_search_variants(company.name))
             missing_info.append(
-                "No verified official website URL available. Checked Wikidata and regulatory records; manual website verification required before deep crawling."
+                f"No verified official website URL available after checking Wikidata variants ({attempted}) and regulatory records. "
+                "Add or verify the official domain manually, or enable a permitted search/enrichment provider to resolve it automatically."
             )
             return await _finalize_research(status_override="needs_manual_verification")
 

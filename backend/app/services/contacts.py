@@ -134,6 +134,104 @@ def compute_relevance_rationale(
     )
 
 
+def infer_department_and_seniority(job_title: str) -> tuple[str, str]:
+    """Infer operational department and seniority tier from job title."""
+    low = (job_title or "").lower()
+    if any(k in low for k in ("claims", "fnol", "loss run")):
+        dept = "Claims Operations"
+    elif any(k in low for k in ("underwriting", "policy admin", "submission")):
+        dept = "Underwriting Operations"
+    elif any(k in low for k in ("automation", "rpa", "digital transformation", "process improvement", "process excellence")):
+        dept = "Automation & Transformation"
+    elif any(k in low for k in ("accounts payable", "finance", "cfo", "controller", "billing", "shared services")):
+        dept = "Finance & Shared Services"
+    elif any(k in low for k in ("cio", "cto", "technology", "information systems", "enterprise app", "it ")):
+        dept = "Technology & IT"
+    elif any(k in low for k in ("operations", "coo", "operating officer", "business operations")):
+        dept = "Operations"
+    elif any(k in low for k in ("ceo", "founder", "president", "managing director")):
+        dept = "Executive"
+    else:
+        dept = "Other"
+
+    if any(k in low for k in ("chief ", "coo", "cio", "cto", "cfo", "ceo", "cdo", "founder", "president")):
+        sen = "c_level"
+    elif any(k in low for k in ("svp", "evp", "senior vice president")):
+        sen = "svp"
+    elif any(k in low for k in ("vp", "vice president", "head of")):
+        sen = "vp_head"
+    elif "director" in low:
+        sen = "director"
+    elif "manager" in low or "lead" in low:
+        sen = "manager"
+    else:
+        sen = "individual"
+    return dept, sen
+
+
+def score_contact_relevance(
+    job_title: str,
+    department: Optional[str] = None,
+    seniority: Optional[str] = None,
+    verification_status: str = "unverified",
+    email: Optional[str] = None,
+    signals: Optional[List[OperationalSignal]] = None,
+    industry: str = "",
+) -> tuple[int, Dict[str, int]]:
+    """Score contact relevance (0-100) independently from company fit.
+
+    A Director of Claims Ops outranks a CEO when the identified problem is in Claims Ops.
+    """
+    inferred_dept, inferred_sen = infer_department_and_seniority(job_title)
+    dept = department or inferred_dept
+    sen = seniority if seniority and seniority != "unknown" else inferred_sen
+
+    dept_scores = {
+        "Claims Operations": 28,
+        "Underwriting Operations": 26,
+        "Automation & Transformation": 28,
+        "Operations": 24,
+        "Finance & Shared Services": 20,
+        "Technology & IT": 18,
+        "Executive": 14,
+        "Other": 5,
+    }
+    dept_pts = dept_scores.get(dept, 5)
+
+    # Workflow alignment bonus
+    sig_text = " ".join(f"{s.signal_category} {s.workflow_name or ''} {s.possible_problem}" for s in (signals or [])).lower()
+    low_title = (job_title or "").lower()
+    wf_pts = 8
+    if "claim" in sig_text and "claim" in low_title:
+        wf_pts = 22
+    elif "underwrit" in sig_text and "underwrit" in low_title:
+        wf_pts = 22
+    elif any(k in sig_text for k in ("invoice", "billing", "reconcil")) and any(k in low_title for k in ("finance", "ap", "controller", "billing")):
+        wf_pts = 20
+    elif any(k in low_title for k in ("automation", "transformation", "operations")) and signals:
+        wf_pts = 18
+
+    # Decision authority & seniority
+    sen_pts = {"vp_head": 18, "director": 17, "svp": 16, "c_level": 14, "manager": 12, "individual": 4}.get(sen, 8)
+    title_pts = 14 if any(k in low_title for k in ("claims", "underwriting", "automation", "operations", "transformation", "ap", "controller")) else 7
+
+    # Data confidence
+    data_pts = 0
+    if verification_status in {"user_verified", "source_verified"}:
+        data_pts += 12
+    if email:
+        data_pts += 6
+
+    breakdown = {
+        "department_relevance": dept_pts,
+        "workflow_alignment": wf_pts,
+        "seniority_authority": sen_pts,
+        "job_title_relevance": title_pts,
+        "data_confidence": data_pts,
+    }
+    return min(100, sum(breakdown.values())), breakdown
+
+
 async def create_contact_for_company(
     db: AsyncSession,
     team_id: uuid.UUID,
@@ -201,6 +299,28 @@ async def create_contact_for_company(
     if found_by_name is not None:
         return found_by_name
 
+    dept, sen = infer_department_and_seniority(clean_title)
+    sigs_for_score = list(
+        (
+            await db.execute(
+                select(OperationalSignal).where(
+                    OperationalSignal.company_id == company_id,
+                    OperationalSignal.team_id == team_id,
+                )
+            )
+        ).scalars().all()
+    )
+    rel_score, rel_breakdown = score_contact_relevance(
+        job_title=clean_title,
+        department=dept,
+        seniority=sen,
+        verification_status=verification_status,
+        email=clean_email,
+        signals=sigs_for_score,
+    )
+    status_val = "verified" if verification_status in {"source_verified", "user_verified"} else "needs_verification"
+    conf_val = "high" if verification_status in {"source_verified", "user_verified"} else ("medium" if clean_email else "low")
+
     contact = Contact(
         team_id=team_id,
         company_id=company_id,
@@ -214,6 +334,15 @@ async def create_contact_for_company(
         relevance=relevance,
         relevance_rationale=relevance_rationale,
         associated_workflow=associated_workflow,
+        department=dept,
+        seniority=sen,
+        source_url=public_profile_url,
+        discovery_method=data_source,
+        contact_status=status_val,
+        confidence_level=conf_val,
+        relevance_score=rel_score,
+        relevance_breakdown=rel_breakdown,
+        last_verified_at=datetime.now(timezone.utc) if status_val == "verified" else None,
         apollo_person_id=apollo_person_id,
     )
     db.add(contact)

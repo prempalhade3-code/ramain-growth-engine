@@ -12,6 +12,7 @@ from app.core.config import get_settings
 from app.core.logging import get_logger
 from app.models.company import Company, Evidence, OperationalSignal
 from app.models.crm import Contact, Lead
+from app.models.gtm import OutreachVersion
 from app.models.outreach import OutreachActivity, OutreachDraft
 
 logger = get_logger(__name__)
@@ -169,10 +170,32 @@ async def generate_outreach_draft(
             "evidence_id": str(ev.id),
             "source_url": ev.source_url,
             "page_type": ev.page_type,
+            "evidence_level": ev.evidence_level,
             "excerpt": ev.excerpt[:240],
         }
         for ev in evidences
     ]
+
+    evidence_claims: List[Dict[str, Any]] = [
+        {
+            "claim": ev.observed_fact[:220],
+            "evidence_id": str(ev.id),
+            "source_url": ev.source_url,
+            "confidence": ev.confidence_level,
+            "kind": "fact" if ev.evidence_level == "DIRECT" else "hypothesis",
+        }
+        for ev in evidences
+    ]
+    if signal:
+        evidence_claims.append(
+            {
+                "claim": f"Potential RamAIn application: {signal.ramain_use_case[:220]}",
+                "evidence_id": str(signal.evidence_id) if signal.evidence_id else None,
+                "source_url": evidences[0].source_url if evidences else None,
+                "confidence": signal.confidence_level,
+                "kind": "hypothesis",
+            }
+        )
 
     missing_note = (
         " [Note: No direct public evidence recorded yet — review and personalize manually before sending.]"
@@ -197,11 +220,30 @@ async def generate_outreach_draft(
         follow_up_body=follow_up_body,
         targeting_reason=targeting_reason,
         evidence_used=evidence_used,
+        evidence_claims=evidence_claims,
+        channel="email",
+        version_number=1,
+        recipient_email=contact.email if contact else None,
         generation_method=generation_method,
         status="draft",
     )
     db.add(draft)
     await db.flush()
+
+    db.add(
+        OutreachVersion(
+            team_id=team_id,
+            draft_id=draft.id,
+            version_number=1,
+            subject=subject,
+            email_body=email_body,
+            linkedin_intro=linkedin_intro,
+            follow_up_body=follow_up_body,
+            status_at_snapshot="draft",
+            edited_by=actor_user_id,
+            change_note="Initial evidence-backed draft generation",
+        )
+    )
 
     if lead and lead.pipeline_stage in {"discovered", "research_completed", "qualified", "decision_maker_identified"}:
         lead.pipeline_stage = "outreach_drafted"
