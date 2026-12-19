@@ -88,3 +88,14 @@ class ScoringConfig(Base, UUIDTimestampMixin):
     weight_decision_maker: Mapped[int] = mapped_column(Integer, default=10, nullable=False)
     high_priority_threshold: Mapped[int] = mapped_column(Integer, default=75, nullable=False)
     medium_priority_threshold: Mapped[int] = mapped_column(Integer, default=50, nullable=False)
+    research_weights: Mapped[Dict[str, int]] = mapped_column(
+        JSON,
+        default=lambda: {
+            "workflow_relevance": 25,
+            "evidence_strength": 25,
+            "capability_fit": 20,
+            "complexity_scale": 15,
+            "tech_friction": 15,
+        },
+        nullable=False,
+    )

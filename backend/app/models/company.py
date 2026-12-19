@@ -54,7 +54,17 @@ class Company(Base, UUIDTimestampMixin):
     employee_count: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
     size_band: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
     discovery_source: Mapped[str] = mapped_column(String(80), default="manual_url", nullable=False, index=True)
-    research_status: Mapped[str] = mapped_column(String(40), default="pending", nullable=False, index=True)
+    research_status: Mapped[str] = mapped_column(String(40), default="not_researched", nullable=False, index=True)
+    research_score: Mapped[Optional[int]] = mapped_column(Integer, nullable=True, index=True)
+    research_fit_tier: Mapped[Optional[str]] = mapped_column(
+        String(40), nullable=True, index=True
+    )  # strong_fit | potential_fit | weak_fit | insufficient_evidence
+    research_confidence: Mapped[Optional[str]] = mapped_column(String(20), nullable=True)  # high | medium | low | none
+    research_score_breakdown: Mapped[Dict[str, Any]] = mapped_column(JSON, default=dict, nullable=False)
+    research_conclusion: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    research_profile_json: Mapped[Dict[str, Any]] = mapped_column(JSON, default=dict, nullable=False)
+    research_score_override: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    research_score_override_reason: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     qualification_status: Mapped[str] = mapped_column(String(40), default="unreviewed", nullable=False, index=True)
     apollo_org_id: Mapped[Optional[str]] = mapped_column(String(120), nullable=True)
     hubspot_company_id: Mapped[Optional[str]] = mapped_column(String(120), nullable=True)
@@ -140,8 +150,20 @@ class Evidence(Base, UUIDTimestampMixin):
         Uuid(as_uuid=True), ForeignKey("research_jobs.id", ondelete="SET NULL"), nullable=True
     )
     source_url: Mapped[str] = mapped_column(String(1000), nullable=False)
+    evidence_title: Mapped[Optional[str]] = mapped_column(String(300), nullable=True)
+    source_type: Mapped[str] = mapped_column(String(64), default="website", nullable=False)
+    publisher: Mapped[Optional[str]] = mapped_column(String(200), nullable=True)
+    published_at: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
     page_title: Mapped[Optional[str]] = mapped_column(String(300), nullable=True)
-    page_type: Mapped[str] = mapped_column(String(64), default="general", nullable=False)  # homepage | about | services | careers | case_study | docs | manual
+    page_type: Mapped[str] = mapped_column(String(64), default="general", nullable=False)  # homepage | about | services | careers | case_study | docs | manual | sec_filing
+    finding_category: Mapped[str] = mapped_column(String(64), default="other", nullable=False, index=True)
+    confidence_level: Mapped[str] = mapped_column(String(20), default="medium", nullable=False)
+    evidence_level: Mapped[str] = mapped_column(
+        String(20), default="DIRECT", nullable=False, index=True
+    )  # DIRECT | INDIRECT | HYPOTHESIS
+    workflow_name: Mapped[Optional[str]] = mapped_column(String(160), nullable=True)
+    research_notes: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    is_contradictory: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     observed_fact: Mapped[str] = mapped_column(Text, nullable=False)
     excerpt: Mapped[str] = mapped_column(Text, nullable=False)
     extraction_method: Mapped[str] = mapped_column(String(64), default="http_bs4", nullable=False)
@@ -168,6 +190,15 @@ class OperationalSignal(Base, UUIDTimestampMixin):
         Uuid(as_uuid=True), ForeignKey("evidence.id", ondelete="SET NULL"), nullable=True, index=True
     )
     signal_category: Mapped[str] = mapped_column(String(80), nullable=False, index=True)
+    workflow_name: Mapped[Optional[str]] = mapped_column(String(160), nullable=True)
+    process_summary: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    departments_roles: Mapped[Optional[str]] = mapped_column(String(300), nullable=True)
+    employee_tasks: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    systems_involved: Mapped[Optional[str]] = mapped_column(String(300), nullable=True)
+    manual_indicators: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    expected_benefit: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    feasibility: Mapped[str] = mapped_column(String(40), default="unknown", nullable=False)
+    evidence_level: Mapped[str] = mapped_column(String(20), default="HYPOTHESIS", nullable=False)
     possible_problem: Mapped[str] = mapped_column(Text, nullable=False)
     ramain_use_case: Mapped[str] = mapped_column(Text, nullable=False)
     confidence_level: Mapped[str] = mapped_column(String(20), default="medium", nullable=False)  # low | medium | high

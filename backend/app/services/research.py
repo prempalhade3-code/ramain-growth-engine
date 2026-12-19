@@ -13,6 +13,7 @@ Safety & etiquette:
 - Deduplicates CompanySource and OperationalSignal records across re-runs.
 """
 
+import asyncio
 import hashlib
 import json
 import re
@@ -31,9 +32,19 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.config import get_settings
 from app.core.logging import get_logger
 from app.core.url_safety import validate_public_http_url
+from app.integrations.sec_edgar.adapter import SUBMISSIONS_URL
+from app.integrations.wikidata.adapter import WikidataAdapter
+from app.models.auth import ScoringConfig
 from app.models.company import Company, CompanySource, Evidence, OperationalSignal, ResearchJob
 from app.models.crm import Lead
 from app.services.contacts import create_contact_for_company
+from app.services.research_intelligence import (
+    DUTY_ACTION_VERBS,
+    analyze_page_for_workflows_and_evidence,
+    build_research_profile_and_conclusion,
+    build_workflow_opportunity,
+    compute_research_fit_score,
+)
 from app.services.scoring import recalculate_lead_score
 
 logger = get_logger(__name__)
@@ -349,7 +360,15 @@ def classify_page_type(url: str) -> str:
         return "about"
     if "service" in path or "solution" in path:
         return "services"
-    if "doc" in path or "help" in path:
+    if "news" in path or "press" in path or "blog" in path:
+        return "news"
+    if "partner" in path or "integration" in path:
+        return "technology"
+    if "faq" in path or "help" in path or "support" in path:
+        return "faq"
+    if "coi" in path or "certificate" in path or "billing" in path:
+        return "billing"
+    if "doc" in path:
         return "docs"
     return "general"
 
@@ -581,20 +600,13 @@ def discover_internal_links(base_url: str, html: str, limit: int = 5) -> List[st
         if full in seen:
             continue
         p_low = parsed.path.lower()
-        if any(t in p_low for t in ("career", "job", "open-role", "join-us", "work-with-us")):
+        if any(t in p_low for t in ("career", "job", "open-role", "join-us", "work-with-us", "claim", "underwrit", "operation", "policy-admin", "coi", "certificate", "submit")):
             seen.add(full)
             priority_buckets[0].append(full)
-        elif any(t in p_low for t in ("leader", "team", "executive", "about", "our-people", "who-we-are")):
+        elif any(t in p_low for t in ("tech", "integration", "billing", "finance", "accounts-payable", "compliance", "procurement", "faq", "help", "case")):
             seen.add(full)
             priority_buckets[1].append(full)
-        elif any(
-            t in p_low
-            for t in (
-                "operation", "claim", "underwrit", "policy-admin", "finance",
-                "accounts-payable", "compliance", "procurement", "investor",
-                "annual-report", "tech", "service", "solution", "case",
-            )
-        ):
+        elif any(t in p_low for t in ("service", "solution", "news", "press", "investor", "annual-report", "partner", "broker", "agent", "about")):
             seen.add(full)
             priority_buckets[2].append(full)
 
@@ -727,11 +739,15 @@ def analyze_sentences_for_signals(
         for rule in SIGNAL_RULES:
             if rule.category in used_categories_for_page:
                 continue
-            # Operational hiring phrases are meaningful ONLY on careers/jobs/docs/manual pages (not brand/solution pages)
-            if rule.category == "operational_hiring" and page_type not in {"careers", "docs", "manual"}:
+            # Operational hiring phrases are meaningful ONLY on careers/jobs/docs/manual pages AND with real duty verb
+            if rule.category == "operational_hiring" and (
+                page_type not in {"careers", "docs", "manual"} or not DUTY_ACTION_VERBS.search(sentence)
+            ):
                 continue
             hit = next((kw for kw in rule.phrases if kw in low), None)
             if hit:
+                if rule.category == "document_heavy_processes" and (sentence.strip().endswith("?") or len(sentence) < 55):
+                    continue
                 used_categories_for_page.add(rule.category)
                 # Slightly lower confidence on generic homepage vs concrete careers/docs pages
                 score = rule.confidence_score
@@ -828,7 +844,7 @@ async def run_company_research(
 
     job.status = "running"
     job.started_at = job.started_at or datetime.now(timezone.utc)
-    company.research_status = "running"
+    company.research_status = "in_progress"
     await db.flush()
 
     pages_crawled = 0
@@ -837,15 +853,259 @@ async def run_company_research(
     observed_excerpts: List[str] = []
     negative_evidence_found: List[Dict[str, Any]] = []
     seen_negative_cats: set[str] = set()
+    all_platforms_found: List[Dict[str, str]] = []
+    seen_platform_names: set[str] = set()
     detected_ats: List[Tuple[str, str]] = []
     crawled_page_types = set()
     visited_urls = set()
+    missing_info: List[str] = []
+    now = datetime.now(timezone.utc)
+
+    async def _finalize_research(status_override: Optional[str] = None) -> ResearchJob:
+        """Persist research profile (A-G), 25/25/20/15/15 score, conclusion, and lead rescore."""
+        all_sources = (
+            await db.execute(select(CompanySource).where(CompanySource.company_id == company.id, CompanySource.team_id == team_id))
+        ).scalars().all()
+        all_ev = (
+            await db.execute(
+                select(Evidence).where(Evidence.company_id == company.id, Evidence.team_id == team_id).order_by(Evidence.observed_at.desc())
+            )
+        ).scalars().all()
+        all_sig = (
+            await db.execute(
+                select(OperationalSignal).where(OperationalSignal.company_id == company.id, OperationalSignal.team_id == team_id)
+            )
+        ).scalars().all()
+
+        sc_cfg = (
+            await db.execute(select(ScoringConfig).where(ScoringConfig.team_id == team_id))
+        ).scalar_one_or_none()
+        r_weights = sc_cfg.research_weights if (sc_cfg and sc_cfg.research_weights) else None
+
+        score_res = compute_research_fit_score(
+            evidence_rows=list(all_ev),
+            signal_rows=list(all_sig),
+            platforms_found=all_platforms_found,
+            scale_indicator=company.scale_indicator,
+            employee_count=company.employee_count,
+            weights=r_weights,
+        )
+        profile, conclusion = build_research_profile_and_conclusion(
+            company=company,
+            sources=list(all_sources),
+            evidence_rows=list(all_ev),
+            signal_rows=list(all_sig),
+            platforms_found=all_platforms_found,
+            missing_info=missing_info,
+            score_result=score_res,
+        )
+
+        if not company.research_score_override:
+            company.research_score = score_res["score"]
+            company.research_fit_tier = score_res["fit_tier"]
+        company.research_confidence = score_res["confidence"]
+        company.research_score_breakdown = score_res["breakdown"]
+        company.research_conclusion = conclusion
+        company.research_profile_json = profile
+        company.last_researched_at = datetime.now(timezone.utc)
+
+        if status_override:
+            company.research_status = status_override
+        elif score_res["direct_count"] > 0 or score_res["indirect_count"] > 0:
+            company.research_status = "completed"
+        else:
+            company.research_status = "insufficient_information"
+
+        job.status = "completed"
+        job.progress_pct = 100
+        job.current_step = company.research_status.replace("_", " ").title()
+        job.pages_crawled = pages_crawled
+        job.evidence_found = evidence_created
+        job.signals_found = signals_created
+        job.missing_information = missing_info
+        job.completed_at = datetime.now(timezone.utc)
+        await db.flush()
+
+        await recalculate_lead_score(db=db, team_id=team_id, company_id=company.id, actor_user_id=actor_user_id)
+        return job
+
+    async def _persist_finding_and_opportunity(item: Dict[str, Any], opp: Optional[Dict[str, Any]], fallback_method: str) -> None:
+        nonlocal evidence_created, signals_created
+        excerpt = str(item.get("excerpt") or "").strip()
+        if not excerpt:
+            return
+        observed_excerpts.append(excerpt)
+        content_hash = hashlib.sha256(f"{company.id}:{excerpt}".encode("utf-8")).hexdigest()
+        ev = (
+            await db.execute(select(Evidence).where(Evidence.company_id == company.id, Evidence.content_hash == content_hash))
+        ).scalar_one_or_none()
+        if ev is None:
+            ev = Evidence(
+                team_id=team_id,
+                company_id=company.id,
+                research_job_id=job.id,
+                source_url=str(item["source_url"]),
+                evidence_title=str(item.get("evidence_title") or "")[:300] or None,
+                source_type=str(item.get("source_type") or "website"),
+                publisher=str(item.get("publisher") or "")[:200] or None,
+                published_at=str(item.get("published_at") or "")[:64] or None,
+                page_title=str(item.get("page_title") or "")[:300] or None,
+                page_type=str(item.get("page_type") or "general"),
+                finding_category=str(item.get("finding_category") or "other"),
+                confidence_level=str(item.get("confidence_level") or "medium"),
+                evidence_level=str(item.get("evidence_level") or "INDIRECT"),
+                workflow_name=str(item["workflow_name"])[:160] if item.get("workflow_name") else None,
+                research_notes=str(item.get("research_notes") or "") or None,
+                is_contradictory=bool(item.get("is_contradictory", False)),
+                observed_fact=str(item.get("observed_fact") or excerpt[:200]),
+                excerpt=excerpt,
+                extraction_method=str(item.get("extraction_method") or fallback_method),
+                verification_status="observed",
+                content_hash=content_hash,
+                observed_at=now,
+            )
+            db.add(ev)
+            await db.flush()
+            evidence_created += 1
+
+        if opp is not None:
+            sig_cat = str(opp["signal_category"])
+            existing_sig = (
+                await db.execute(
+                    select(OperationalSignal.id).where(
+                        OperationalSignal.company_id == company.id,
+                        OperationalSignal.evidence_id == ev.id,
+                        OperationalSignal.signal_category == sig_cat,
+                    )
+                )
+            ).scalar_one_or_none()
+            if existing_sig is None:
+                db.add(
+                    OperationalSignal(
+                        team_id=team_id,
+                        company_id=company.id,
+                        evidence_id=ev.id,
+                        signal_category=sig_cat,
+                        workflow_name=str(opp.get("workflow_name") or "")[:160] or None,
+                        process_summary=opp.get("process_summary"),
+                        departments_roles=opp.get("departments_roles"),
+                        employee_tasks=opp.get("employee_tasks"),
+                        systems_involved=opp.get("systems_involved"),
+                        manual_indicators=opp.get("manual_indicators"),
+                        expected_benefit=opp.get("expected_benefit"),
+                        feasibility=str(opp.get("feasibility") or "unknown"),
+                        evidence_level="HYPOTHESIS",
+                        possible_problem=str(opp["possible_problem"]),
+                        ramain_use_case=str(opp["ramain_use_case"]),
+                        confidence_level=str(opp.get("confidence_level") or "low"),
+                        confidence_score=float(opp.get("confidence_score") or 0.55),
+                        analysis_method="deterministic_pattern",
+                        missing_information=str(opp.get("missing_information") or ""),
+                        analyzed_at=now,
+                    )
+                )
+                signals_created += 1
 
     job.progress_pct = 5
-    job.current_step = "Validating URL & robots.txt"
+    job.current_step = "Checking identity & alternative public sources"
     await db.flush()
 
     try:
+        # Handle companies without verified websites (NEVER invent domains)
+        if not company.website or not company.website.startswith(("http://", "https://")) or company.domain.startswith("unverified:"):
+            wd = WikidataAdapter()
+            resolved = await wd.resolve_official_website(company.name)
+            if resolved:
+                dup_dom = (
+                    await db.execute(
+                        select(Company.id).where(
+                            Company.team_id == team_id,
+                            Company.domain == resolved["domain"],
+                            Company.id != company.id,
+                        )
+                    )
+                ).scalar_one_or_none()
+                if dup_dom is None:
+                    company.website = resolved["website"]
+                    company.domain = resolved["domain"]
+                if resolved.get("description") and not company.description:
+                    company.description = resolved["description"]
+                if resolved.get("employee_count") and not company.employee_count:
+                    company.employee_count = resolved["employee_count"]
+                existing_wd = (
+                    await db.execute(
+                        select(CompanySource.id).where(
+                            CompanySource.company_id == company.id,
+                            CompanySource.url == resolved["wikidata_url"],
+                        )
+                    )
+                ).scalar_one_or_none()
+                if existing_wd is None:
+                    db.add(
+                        CompanySource(
+                            team_id=team_id,
+                            company_id=company.id,
+                            source_type="wikidata",
+                            url=resolved["wikidata_url"],
+                            title=f"Wikidata verified identity ({resolved['qid']})",
+                        )
+                    )
+
+        # Public SEC EDGAR regulatory record check for CIK-tagged companies
+        if company.external_id and company.external_id.startswith("CIK:"):
+            cik_padded = company.external_id.split(":", 1)[1].zfill(10)
+            sec_url = SUBMISSIONS_URL.format(cik_padded=cik_padded)
+            try:
+                async with httpx.AsyncClient(headers={"User-Agent": settings.sec_edgar_user_agent}, timeout=10.0) as sc:
+                    s_resp = await sc.get(sec_url)
+                    if s_resp.status_code == 200:
+                        sub = s_resp.json()
+                        sic_desc = sub.get("sicDescription") or ""
+                        exchanges = ", ".join(sub.get("exchanges") or [])
+                        tickers = ", ".join(sub.get("tickers") or [])
+                        recent = (sub.get("filings") or {}).get("recent") or {}
+                        forms = recent.get("form") or []
+                        dates = recent.get("filingDate") or []
+                        latest_10k = next((dates[i] for i, f in enumerate(forms) if f == "10-K" and i < len(dates)), None)
+                        fact_text = (
+                            f"SEC EDGAR filing record for {sub.get('name', company.name)} (CIK {cik_padded}"
+                            + (f", SIC: {sic_desc}" if sic_desc else "")
+                            + (f", Ticker: {tickers}" if tickers else "")
+                            + (f", Exchange: {exchanges}" if exchanges else "")
+                            + (f", Latest 10-K filed: {latest_10k}" if latest_10k else "")
+                            + ")."
+                        )
+                        if not company.description:
+                            company.description = fact_text
+                        await _persist_finding_and_opportunity(
+                            {
+                                "evidence_title": "SEC EDGAR 10-K Regulatory Record",
+                                "source_url": f"https://www.sec.gov/edgar/browse/?CIK={cik_padded}",
+                                "source_type": "sec_filing",
+                                "publisher": "U.S. SEC EDGAR",
+                                "published_at": latest_10k,
+                                "page_title": f"SEC Filings — {company.name}",
+                                "page_type": "investors",
+                                "finding_category": "other",
+                                "confidence_level": "medium",
+                                "evidence_level": "INDIRECT",
+                                "observed_fact": fact_text,
+                                "excerpt": fact_text,
+                                "research_notes": "Official regulatory filing record; does not establish manual internal UI workflows by itself.",
+                                "extraction_method": "sec_edgar_api",
+                            },
+                            None,
+                            "sec_edgar_api",
+                        )
+            except Exception as exc:
+                logger.warning(f"SEC EDGAR lookup skipped for {company.name}: {exc}")
+
+        if not company.website or not company.website.startswith(("http://", "https://")) or company.domain.startswith("unverified:"):
+            missing_info.append(
+                "No verified official website URL available. Checked Wikidata and regulatory records; manual website verification required before deep crawling."
+            )
+            return await _finalize_research(status_override="needs_manual_verification")
+
         validate_public_http_url(company.website, allow_localhost=False)
         headers = {"User-Agent": settings.research_user_agent}
         async with httpx.AsyncClient(
@@ -910,7 +1170,7 @@ async def run_company_research(
                     job.evidence_found = evidence_created
                     job.signals_found = signals_created
                     job.completed_at = datetime.now(timezone.utc)
-                    company.research_status = "pending"
+                    company.research_status = "not_researched"
                     await db.flush()
                     return job
 
@@ -931,15 +1191,14 @@ async def run_company_research(
                     if home_resp.status_code >= 400 or "text/html" not in home_resp.headers.get("content-type", ""):
                         continue
                 else:
+                    await asyncio.sleep(0.25)
                     if rp is not None and not rp.can_fetch(settings.research_user_agent, url):
                         continue
                     try:
                         resp = await _safe_get_html(client, url)
                     except (httpx.HTTPError, ValueError, PermissionError):
                         continue
-                    if resp is None:
-                        continue
-                    if resp.status_code >= 400 or "text/html" not in resp.headers.get("content-type", ""):
+                    if resp is None or resp.status_code >= 400 or "text/html" not in resp.headers.get("content-type", ""):
                         continue
                     resp_url = str(resp.url)
                     html_body = resp.text
@@ -969,18 +1228,15 @@ async def run_company_research(
                 page_type = classify_page_type(resp_url.rstrip("/"))
                 crawled_page_types.add(page_type)
 
-                # JSON-LD structured facts (Organization, JobPosting, Person)
                 jsonld = extract_jsonld_artifacts(html_body)
                 org_meta = jsonld.get("organization") or {}
                 if org_meta.get("description") and not company.description:
                     company.description = str(org_meta["description"])[:600]
                 if org_meta.get("employee_count") and not company.employee_count:
                     company.employee_count = int(org_meta["employee_count"])
-
                 if page_type == "homepage" and not company.description and sentences:
                     company.description = " ".join(sentences[:2])[:600]
 
-                # Detect linked public ATS job boards (informational only; never bypass auth)
                 for ats_host, ats_url in detect_ats_links(resp_url, html_body):
                     if all(existing_url != ats_url for _, existing_url in detected_ats):
                         detected_ats.append((ats_host, ats_url))
@@ -1003,7 +1259,6 @@ async def run_company_research(
                                 )
                             )
 
-                # Deduplicate CompanySource by (company_id, url)
                 existing_src = (
                     await db.execute(
                         select(CompanySource.id).where(
@@ -1023,115 +1278,104 @@ async def run_company_research(
                         )
                     )
 
-                # Extract public leadership contacts from leadership/about/operations pages (or JSON-LD Person anywhere)
-                if page_type in {"leadership", "about", "homepage"}:
-                    extracted_people = (
-                        extract_public_leadership_contacts(html_body)
-                        if page_type in {"leadership", "about"}
-                        else jsonld.get("people", [])
-                    )
-                    for full_name, job_title in extracted_people:
-                        await create_contact_for_company(
-                            db=db,
-                            team_id=team_id,
-                            company_id=company.id,
-                            full_name=full_name,
-                            job_title=job_title,
-                            public_profile_url=resp_url,
-                            data_source="company_website",
-                            verification_status="source_verified",
-                            relevance="primary",
-                            actor_user_id=actor_user_id,
-                        )
-
-                # Negative evidence check (deduplicated per category)
                 for neg in detect_negative_evidence(sentences, resp_url):
                     if neg["category"] not in seen_negative_cats:
                         seen_negative_cats.add(neg["category"])
                         negative_evidence_found.append(neg)
 
-                # Analyze body sentences + JSON-LD JobPosting descriptions
-                matched = analyze_sentences_for_signals(sentences, resp_url, page_type)
-                for m in matched:
-                    m["extraction_method"] = page_method
-                    m["page_title"] = (page_title or page_type.title())[:300]
+                # Step 2 Deep Workflow, Platform, Job Duty & Contradiction Analysis
+                wf_findings, page_platforms, _contras = analyze_page_for_workflows_and_evidence(
+                    sentences=sentences,
+                    source_url=resp_url,
+                    page_title=page_title or page_type.title(),
+                    page_type=page_type,
+                    source_type="website",
+                    extraction_method=page_method,
+                )
+                for pl in page_platforms:
+                    if pl["name"] not in seen_platform_names:
+                        seen_platform_names.add(pl["name"])
+                        all_platforms_found.append(pl)
 
+                for f in wf_findings:
+                    opp = build_workflow_opportunity(f)
+                    await _persist_finding_and_opportunity(f, opp, page_method)
+
+                # Structured JSON-LD JobPosting descriptions
                 for jp in jsonld.get("job_postings") or []:
-                    jp_matches = analyze_sentences_for_signals(jp["sentences"], resp_url, "careers")
-                    for m in jp_matches:
-                        m["extraction_method"] = "jsonld_job_posting"
-                        m["page_title"] = (jp.get("title") or page_title or "Job Posting")[:300]
-                        matched.append(m)
-
-                now = datetime.now(timezone.utc)
-                for item in matched:
-                    excerpt = str(item["excerpt"])
-                    observed_excerpts.append(excerpt)
-                    content_hash = hashlib.sha256(f"{company.id}:{excerpt}".encode("utf-8")).hexdigest()
-
-                    existing_ev = await db.execute(
-                        select(Evidence).where(
-                            Evidence.company_id == company.id,
-                            Evidence.content_hash == content_hash,
-                        )
+                    jp_findings, jp_platforms, _ = analyze_page_for_workflows_and_evidence(
+                        sentences=jp["sentences"],
+                        source_url=resp_url,
+                        page_title=(jp.get("title") or page_title or "Job Posting")[:300],
+                        page_type="careers",
+                        source_type="job_posting",
+                        extraction_method="jsonld_job_posting",
                     )
-                    ev = existing_ev.scalar_one_or_none()
-                    if ev is None:
-                        ev = Evidence(
-                            team_id=team_id,
-                            company_id=company.id,
-                            research_job_id=job.id,
-                            source_url=str(item["source_url"]),
-                            page_title=str(item.get("page_title") or "")[:300] or None,
-                            page_type=str(item["page_type"]),
-                            observed_fact=str(item["observed_fact"]),
-                            excerpt=excerpt,
-                            extraction_method=str(item.get("extraction_method") or page_method),
-                            verification_status="observed",
-                            content_hash=content_hash,
-                            observed_at=now,
-                        )
-                        db.add(ev)
-                        await db.flush()
-                        evidence_created += 1
+                    for pl in jp_platforms:
+                        if pl["name"] not in seen_platform_names:
+                            seen_platform_names.add(pl["name"])
+                            all_platforms_found.append(pl)
+                    for f in jp_findings:
+                        opp = build_workflow_opportunity(f)
+                        await _persist_finding_and_opportunity(f, opp, "jsonld_job_posting")
 
-                    # Deduplicate OperationalSignal by (company_id, evidence_id, signal_category)
-                    sig_cat = str(item["signal_category"])
-                    existing_sig = (
-                        await db.execute(
-                            select(OperationalSignal.id).where(
-                                OperationalSignal.company_id == company.id,
-                                OperationalSignal.evidence_id == ev.id,
-                                OperationalSignal.signal_category == sig_cat,
-                            )
+                # Backward-compatible signal categories for Lead scoring (deduplicated)
+                legacy_matched = analyze_sentences_for_signals(sentences, resp_url, page_type)
+                for m in legacy_matched:
+                    ev_level = (
+                        "DIRECT"
+                        if (
+                            page_type in {"careers", "docs"}
+                            and m["signal_category"] in {"repetitive_manual_workflows", "multiple_systems_portals", "operational_hiring"}
                         )
-                    ).scalar_one_or_none()
-                    if existing_sig is None:
-                        db.add(
-                            OperationalSignal(
-                                team_id=team_id,
-                                company_id=company.id,
-                                evidence_id=ev.id,
-                                signal_category=sig_cat,
-                                possible_problem=str(item["possible_problem"]),
-                                ramain_use_case=str(item["ramain_use_case"]),
-                                confidence_level=str(item["confidence_level"]),
-                                confidence_score=float(item["confidence_score"]),
-                                analysis_method="deterministic_pattern",
-                                missing_information=str(item["missing_information"]),
-                                analyzed_at=now,
-                            )
-                        )
-                        signals_created += 1
+                        else "INDIRECT"
+                    )
+                    finding_dict = {
+                        "evidence_title": f"Signal: {str(m['signal_category']).replace('_', ' ').title()}",
+                        "source_url": str(m["source_url"]),
+                        "source_type": "website",
+                        "publisher": urlparse(str(m["source_url"])).netloc.removeprefix("www."),
+                        "page_title": (page_title or page_type.title())[:300],
+                        "page_type": str(m["page_type"]),
+                        "observed_fact": str(m["observed_fact"]),
+                        "excerpt": str(m["excerpt"]),
+                        "finding_category": (
+                            "manual_work" if m["signal_category"] == "repetitive_manual_workflows"
+                            else "multiple_systems" if m["signal_category"] == "multiple_systems_portals"
+                            else "document_processing" if m["signal_category"] == "document_heavy_processes"
+                            else "high_volume_processing" if m["signal_category"] == "high_volume_operations"
+                            else str(m["signal_category"])
+                        ),
+                        "confidence_level": str(m["confidence_level"]),
+                        "evidence_level": ev_level,
+                        "research_notes": "Matched operational cue on public page; verify manual effort directly.",
+                        "extraction_method": page_method,
+                    }
+                    opp_dict = {
+                        "signal_category": str(m["signal_category"]),
+                        "workflow_name": None,
+                        "process_summary": None,
+                        "departments_roles": None,
+                        "employee_tasks": f"Observed excerpt: \"{str(m['excerpt'])[:220]}\"",
+                        "systems_involved": None,
+                        "manual_indicators": f"{ev_level} signal on {m['page_type']} page.",
+                        "expected_benefit": "Potential reduction in repetitive computer-based tasks (verify volume first).",
+                        "feasibility": "medium" if ev_level == "DIRECT" else "unknown",
+                        "evidence_level": "HYPOTHESIS",
+                        "possible_problem": str(m["possible_problem"]),
+                        "ramain_use_case": str(m["ramain_use_case"]),
+                        "confidence_level": str(m["confidence_level"]),
+                        "confidence_score": float(m["confidence_score"]),
+                        "missing_information": str(m["missing_information"]),
+                    }
+                    await _persist_finding_and_opportunity(finding_dict, opp_dict, page_method)
 
         job.progress_pct = 90
-        job.current_step = "Synthesizing signals & scoring"
+        job.current_step = "Building research profile & scoring"
         await db.flush()
 
-        # Optional LLM synthesis when OPENAI_API_KEY is explicitly configured
         llm_items = await _optional_llm_synthesis(company.name, observed_excerpts)
         if llm_items:
-            now = datetime.now(timezone.utc)
             for item in llm_items:
                 if not isinstance(item, dict) or not item.get("possible_problem"):
                     continue
@@ -1140,10 +1384,11 @@ async def run_company_research(
                         team_id=team_id,
                         company_id=company.id,
                         signal_category=str(item.get("signal_category", "repetitive_manual_workflows"))[:80],
+                        evidence_level="HYPOTHESIS",
                         possible_problem=f"[AI Interpretation] {item['possible_problem']}",
                         ramain_use_case=str(item.get("ramain_use_case", "Evaluate RamAIn UI automation fit.")),
-                        confidence_level="medium",
-                        confidence_score=0.65,
+                        confidence_level="low",
+                        confidence_score=0.55,
                         analysis_method="llm_assisted",
                         missing_information=str(item.get("missing_information", "Verify directly with operations leadership.")),
                         analyzed_at=now,
@@ -1151,20 +1396,18 @@ async def run_company_research(
                 )
                 signals_created += 1
 
-        missing_info: List[str] = []
         if "careers" not in crawled_page_types:
-            missing_info.append("No accessible public careers/jobs page found to assess operational hiring.")
+            missing_info.append("No accessible public careers/jobs page found to assess operational duties.")
         if detected_ats:
             ats_hosts = ", ".join(sorted({h for h, _ in detected_ats}))
             missing_info.append(
-                f"External ATS job board(s) linked ({ats_hosts}); review open operations/claims roles manually or enable Playwright."
+                f"External ATS job board(s) linked ({ats_hosts}); inspect open operations/claims duties manually (not scraped)."
             )
         if pages_crawled == 0:
             missing_info.append("No HTML pages could be fetched (site may require JS rendering, block bots, or be offline).")
-        if signals_created == 0 and evidence_created == 0:
-            missing_info.append("No explicit mentions of portals, manual entry, or document queues found on crawled public pages.")
+        if evidence_created == 0 and len(observed_excerpts) == 0:
+            missing_info.append("Insufficient public evidence: no specific manual workflows, systems, or operational duties found on crawled pages.")
 
-        # Persist deduplicated negative evidence on Lead before rescoring
         lead_res = await db.execute(select(Lead).where(Lead.company_id == company.id, Lead.team_id == team_id))
         lead = lead_res.scalar_one_or_none()
         if lead is None:
@@ -1173,27 +1416,14 @@ async def run_company_research(
             await db.flush()
         lead.negative_evidence = negative_evidence_found
 
-        company.research_status = "completed"
-        company.last_researched_at = datetime.now(timezone.utc)
-        job.status = "completed"
-        job.progress_pct = 100
-        job.current_step = "Completed"
-        job.pages_crawled = pages_crawled
-        job.evidence_found = evidence_created
-        job.signals_found = signals_created
-        job.missing_information = missing_info
-        job.completed_at = datetime.now(timezone.utc)
-        await db.flush()
-
-        await recalculate_lead_score(db=db, team_id=team_id, company_id=company.id, actor_user_id=actor_user_id)
-        return job
+        return await _finalize_research()
 
     except Exception as exc:
         company.research_status = "failed"
         job.status = "failed"
         job.current_step = "Failed"
         job.pages_crawled = pages_crawled
-        job.error_message = str(exc)
+        job.error_message = f"{exc.__class__.__name__}: {exc}" if str(exc) else f"{exc.__class__.__name__}"
         job.completed_at = datetime.now(timezone.utc)
         await db.flush()
         return job

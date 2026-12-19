@@ -68,8 +68,18 @@ class EvidenceResponse(BaseModel):
     id: uuid.UUID
     company_id: uuid.UUID
     source_url: str
+    evidence_title: Optional[str] = None
+    source_type: str = "website"
+    publisher: Optional[str] = None
+    published_at: Optional[str] = None
     page_title: Optional[str] = None
     page_type: str
+    finding_category: str = "other"
+    confidence_level: str = "medium"
+    evidence_level: str = "DIRECT"
+    workflow_name: Optional[str] = None
+    research_notes: Optional[str] = None
+    is_contradictory: bool = False
     observed_fact: str
     excerpt: str
     extraction_method: str
@@ -84,6 +94,15 @@ class OperationalSignalResponse(BaseModel):
     company_id: uuid.UUID
     evidence_id: Optional[uuid.UUID] = None
     signal_category: str
+    workflow_name: Optional[str] = None
+    process_summary: Optional[str] = None
+    departments_roles: Optional[str] = None
+    employee_tasks: Optional[str] = None
+    systems_involved: Optional[str] = None
+    manual_indicators: Optional[str] = None
+    expected_benefit: Optional[str] = None
+    feasibility: str = "unknown"
+    evidence_level: str = "HYPOTHESIS"
     possible_problem: str
     ramain_use_case: str
     confidence_level: str
@@ -153,6 +172,14 @@ class CompanyResponse(BaseModel):
     size_band: Optional[str] = None
     discovery_source: str
     research_status: str
+    research_score: Optional[int] = None
+    research_fit_tier: Optional[str] = None
+    research_confidence: Optional[str] = None
+    research_score_breakdown: Dict[str, Any] = {}
+    research_conclusion: Optional[str] = None
+    research_profile_json: Dict[str, Any] = {}
+    research_score_override: bool = False
+    research_score_override_reason: Optional[str] = None
     qualification_status: str
     apollo_org_id: Optional[str] = None
     hubspot_company_id: Optional[str] = None
@@ -208,6 +235,26 @@ class BulkCompanyImportItem(BaseModel):
 class BulkCompanyImportRequest(BaseModel):
     items: List[BulkCompanyImportItem] = Field(min_length=1, max_length=100)
     trigger_research: bool = False
+
+
+class BatchResearchRequest(BaseModel):
+    mode: str = Field(default="selected", pattern="^(selected|all_eligible|retry_failed|refresh_outdated)$")
+    company_ids: List[uuid.UUID] = []
+    stale_days: int = Field(default=30, ge=1, le=365)
+    limit: int = Field(default=50, ge=1, le=200)
+
+
+class ResearchScoreOverrideRequest(BaseModel):
+    score: int = Field(ge=0, le=100)
+    reason: str = Field(min_length=5, max_length=500)
+
+
+class ResearchWeightsSchema(BaseModel):
+    workflow_relevance: int = Field(ge=0, le=100)
+    evidence_strength: int = Field(ge=0, le=100)
+    capability_fit: int = Field(ge=0, le=100)
+    complexity_scale: int = Field(ge=0, le=100)
+    tech_friction: int = Field(ge=0, le=100)
 
 
 class DiscoverySearchRequest(BaseModel):
