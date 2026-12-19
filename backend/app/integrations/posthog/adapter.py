@@ -1,16 +1,48 @@
-"""PostHog product analytics adapter (strictly PII-free event payloads)."""
+"""PostHog product analytics adapter (strictly recursive PII-free event payloads)."""
 
 from typing import Any, Dict, Optional
 
 from app.core.config import get_settings
 from app.integrations.base import AdapterResult, BaseIntegrationAdapter
 
-FORBIDDEN_PII_KEYS = {"email", "full_name", "name", "email_body", "subject", "phone", "linkedin_intro"}
+FORBIDDEN_PII_KEYS = {
+    "email",
+    "full_name",
+    "name",
+    "contact_name",
+    "first_name",
+    "last_name",
+    "email_body",
+    "follow_up_body",
+    "subject",
+    "phone",
+    "linkedin_intro",
+    "linkedin_url",
+    "public_profile_url",
+    "password",
+    "password_hash",
+    "token",
+    "access_token",
+    "api_key",
+    "secret",
+    "authorization",
+    "summary",
+    "excerpt",
+    "observed_fact",
+}
 
 
-def sanitize_analytics_properties(props: Dict[str, Any]) -> Dict[str, Any]:
-    """Strip any sensitive contact or outreach content fields before sending to PostHog."""
-    return {k: v for k, v in props.items() if k.lower() not in FORBIDDEN_PII_KEYS}
+def sanitize_analytics_properties(props: Any) -> Any:
+    """Recursively strip any sensitive contact, credential, or outreach content fields."""
+    if isinstance(props, dict):
+        return {
+            k: sanitize_analytics_properties(v)
+            for k, v in props.items()
+            if str(k).lower() not in FORBIDDEN_PII_KEYS
+        }
+    if isinstance(props, list):
+        return [sanitize_analytics_properties(item) for item in props]
+    return props
 
 
 class PostHogAdapter(BaseIntegrationAdapter):
@@ -30,10 +62,22 @@ class PostHogAdapter(BaseIntegrationAdapter):
                 ok=False,
                 message="PostHog API key not configured. Analytics remain stored internally in PostgreSQL.",
             )
-        return AdapterResult(
-            ok=True,
-            message=f"PostHog configured ({self.host}). PII-free product telemetry active.",
-        )
+        # Do not send a fake test event; verify host responds cleanly
+        try:
+            resp = await self._request_with_retry("GET", f"{self.host}/decide/?v=3", timeout=5.0, max_retries=0)
+            if resp.status_code < 500:
+                return AdapterResult(
+                    ok=True,
+                    message=f"PostHog host reachable ({self.host}). PII-free telemetry active.",
+                    details={"http_status": resp.status_code},
+                )
+            return AdapterResult(
+                ok=False,
+                error_code=str(resp.status_code),
+                message=f"PostHog host returned HTTP {resp.status_code}.",
+            )
+        except Exception as exc:
+            return AdapterResult(ok=False, message=f"PostHog host unreachable: {exc}")
 
     async def track(self, distinct_id: str, event: str, properties: Optional[Dict[str, Any]] = None) -> AdapterResult:
         if not self.api_key:
@@ -50,8 +94,8 @@ class PostHogAdapter(BaseIntegrationAdapter):
                     "distinct_id": distinct_id,
                     "properties": clean_props,
                 },
-                timeout=5.0,
-                max_retries=1,
+                timeout=3.0,
+                max_retries=0,
             )
             if 200 <= resp.status_code < 300:
                 return AdapterResult(ok=True, message=f"Tracked PostHog event '{event}'.")

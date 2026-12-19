@@ -19,6 +19,7 @@ class CompanyCreate(BaseModel):
     size_band: Optional[str] = None
     discovery_source: str = Field(default="manual", max_length=80)
     source_url: Optional[str] = None
+    apollo_org_id: Optional[str] = None
 
 
 class CompanyUpdate(BaseModel):

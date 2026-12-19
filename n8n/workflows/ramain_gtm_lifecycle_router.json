@@ -2,56 +2,44 @@
   "name": "RamAIn GTM — Lifecycle Webhook Router (10 Events)",
   "nodes": [
     {
-      "parameters": {
-        "httpMethod": "POST",
-        "path": "company_imported",
-        "responseMode": "onReceived",
-        "options": {}
-      },
-      "id": "webhook-company-imported",
-      "name": "Webhook: Company Imported",
-      "type": "n8n-nodes-base.webhook",
-      "typeVersion": 2,
-      "position": [240, 200]
+      "parameters": { "httpMethod": "POST", "path": "company_imported", "responseMode": "onReceived", "options": {} },
+      "id": "wh-1", "name": "1. Company Imported", "type": "n8n-nodes-base.webhook", "typeVersion": 2, "position": [220, 80]
     },
     {
-      "parameters": {
-        "httpMethod": "POST",
-        "path": "prospect_qualified",
-        "responseMode": "onReceived",
-        "options": {}
-      },
-      "id": "webhook-prospect-qualified",
-      "name": "Webhook: Prospect Qualified",
-      "type": "n8n-nodes-base.webhook",
-      "typeVersion": 2,
-      "position": [240, 380]
+      "parameters": { "httpMethod": "POST", "path": "company_research_completed", "responseMode": "onReceived", "options": {} },
+      "id": "wh-2", "name": "2. Research Completed", "type": "n8n-nodes-base.webhook", "typeVersion": 2, "position": [220, 200]
     },
     {
-      "parameters": {
-        "httpMethod": "POST",
-        "path": "outreach_draft_generated",
-        "responseMode": "onReceived",
-        "options": {}
-      },
-      "id": "webhook-outreach-draft",
-      "name": "Webhook: Outreach Draft Generated",
-      "type": "n8n-nodes-base.webhook",
-      "typeVersion": 2,
-      "position": [240, 560]
+      "parameters": { "httpMethod": "POST", "path": "prospect_qualified", "responseMode": "onReceived", "options": {} },
+      "id": "wh-3", "name": "3. Prospect Qualified", "type": "n8n-nodes-base.webhook", "typeVersion": 2, "position": [220, 320]
     },
     {
-      "parameters": {
-        "httpMethod": "POST",
-        "path": "meeting_booked",
-        "responseMode": "onReceived",
-        "options": {}
-      },
-      "id": "webhook-meeting-booked",
-      "name": "Webhook: Meeting Booked",
-      "type": "n8n-nodes-base.webhook",
-      "typeVersion": 2,
-      "position": [240, 740]
+      "parameters": { "httpMethod": "POST", "path": "decision_maker_identified", "responseMode": "onReceived", "options": {} },
+      "id": "wh-4", "name": "4. Decision-Maker Identified", "type": "n8n-nodes-base.webhook", "typeVersion": 2, "position": [220, 440]
+    },
+    {
+      "parameters": { "httpMethod": "POST", "path": "lead_approved", "responseMode": "onReceived", "options": {} },
+      "id": "wh-5", "name": "5. Lead Approved", "type": "n8n-nodes-base.webhook", "typeVersion": 2, "position": [220, 560]
+    },
+    {
+      "parameters": { "httpMethod": "POST", "path": "outreach_draft_generated", "responseMode": "onReceived", "options": {} },
+      "id": "wh-6", "name": "6. Outreach Draft Generated", "type": "n8n-nodes-base.webhook", "typeVersion": 2, "position": [220, 680]
+    },
+    {
+      "parameters": { "httpMethod": "POST", "path": "outreach_sent_manual", "responseMode": "onReceived", "options": {} },
+      "id": "wh-7", "name": "7. Outreach Sent Manually", "type": "n8n-nodes-base.webhook", "typeVersion": 2, "position": [220, 800]
+    },
+    {
+      "parameters": { "httpMethod": "POST", "path": "reply_received", "responseMode": "onReceived", "options": {} },
+      "id": "wh-8", "name": "8. Reply Received", "type": "n8n-nodes-base.webhook", "typeVersion": 2, "position": [220, 920]
+    },
+    {
+      "parameters": { "httpMethod": "POST", "path": "follow_up_due", "responseMode": "onReceived", "options": {} },
+      "id": "wh-9", "name": "9. Follow-Up Due", "type": "n8n-nodes-base.webhook", "typeVersion": 2, "position": [220, 1040]
+    },
+    {
+      "parameters": { "httpMethod": "POST", "path": "meeting_booked", "responseMode": "onReceived", "options": {} },
+      "id": "wh-10", "name": "10. Meeting Booked", "type": "n8n-nodes-base.webhook", "typeVersion": 2, "position": [220, 1160]
     },
     {
       "parameters": {
@@ -60,36 +48,47 @@
         "sendHeaders": true,
         "headerParameters": {
           "parameters": [
-            {
-              "name": "Authorization",
-              "value": "=Bearer {{$env.RAMAIN_SERVICE_JWT}}"
-            }
+            { "name": "Authorization", "value": "=Bearer {{$env.RAMAIN_SERVICE_JWT}}" }
           ]
         },
-        "options": {}
+        "options": { "retryOnFail": true, "maxTries": 3, "waitBetweenTries": 2000 }
       },
       "id": "http-trigger-research",
       "name": "Trigger Backend Research Job",
       "type": "n8n-nodes-base.httpRequest",
       "typeVersion": 4.2,
-      "position": [540, 200]
+      "position": [560, 80]
+    },
+    {
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            { "id": "a1", "name": "event_name", "value": "={{$json.event}}", "type": "string" },
+            { "id": "a2", "name": "received_at", "value": "={{$now.toISO()}}", "type": "string" },
+            { "id": "a3", "name": "payload", "value": "={{JSON.stringify($json.data)}}", "type": "string" }
+          ]
+        },
+        "options": {}
+      },
+      "id": "normalize-event",
+      "name": "Normalize GTM Event (Connect Slack/Email Here)",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [560, 620]
     }
   ],
   "connections": {
-    "Webhook: Company Imported": {
-      "main": [
-        [
-          {
-            "node": "Trigger Backend Research Job",
-            "type": "main",
-            "index": 0
-          }
-        ]
-      ]
-    }
+    "1. Company Imported": { "main": [[{ "node": "Trigger Backend Research Job", "type": "main", "index": 0 }]] },
+    "2. Research Completed": { "main": [[{ "node": "Normalize GTM Event (Connect Slack/Email Here)", "type": "main", "index": 0 }]] },
+    "3. Prospect Qualified": { "main": [[{ "node": "Normalize GTM Event (Connect Slack/Email Here)", "type": "main", "index": 0 }]] },
+    "4. Decision-Maker Identified": { "main": [[{ "node": "Normalize GTM Event (Connect Slack/Email Here)", "type": "main", "index": 0 }]] },
+    "5. Lead Approved": { "main": [[{ "node": "Normalize GTM Event (Connect Slack/Email Here)", "type": "main", "index": 0 }]] },
+    "6. Outreach Draft Generated": { "main": [[{ "node": "Normalize GTM Event (Connect Slack/Email Here)", "type": "main", "index": 0 }]] },
+    "7. Outreach Sent Manually": { "main": [[{ "node": "Normalize GTM Event (Connect Slack/Email Here)", "type": "main", "index": 0 }]] },
+    "8. Reply Received": { "main": [[{ "node": "Normalize GTM Event (Connect Slack/Email Here)", "type": "main", "index": 0 }]] },
+    "9. Follow-Up Due": { "main": [[{ "node": "Normalize GTM Event (Connect Slack/Email Here)", "type": "main", "index": 0 }]] },
+    "10. Meeting Booked": { "main": [[{ "node": "Normalize GTM Event (Connect Slack/Email Here)", "type": "main", "index": 0 }]] }
   },
   "active": false,
-  "settings": {
-    "executionOrder": "v1"
-  }
+  "settings": { "executionOrder": "v1" }
 }

@@ -27,11 +27,15 @@ router = APIRouter(prefix="/outreach", tags=["Outreach Engine"])
 
 
 async def _to_draft_response(db: AsyncSession, d: OutreachDraft) -> OutreachDraftResponse:
-    comp_name = (await db.execute(select(Company.name).where(Company.id == d.company_id))).scalar_one_or_none()
+    comp_name = (
+        await db.execute(select(Company.name).where(Company.id == d.company_id, Company.team_id == d.team_id))
+    ).scalar_one_or_none()
     contact_name = None
     contact_title = None
     if d.contact_id:
-        c = (await db.execute(select(Contact).where(Contact.id == d.contact_id))).scalar_one_or_none()
+        c = (
+            await db.execute(select(Contact).where(Contact.id == d.contact_id, Contact.team_id == d.team_id))
+        ).scalar_one_or_none()
         if c:
             contact_name = c.full_name
             contact_title = c.job_title
@@ -132,6 +136,8 @@ async def update_draft(
     ).scalar_one_or_none()
     if draft is None:
         raise HTTPException(status_code=404, detail="Outreach draft not found")
+    if draft.status in {"sent_manual", "replied"}:
+        raise HTTPException(status_code=400, detail="Cannot edit an outreach draft after it has been sent")
 
     for field_name, val in payload.model_dump(exclude_unset=True).items():
         setattr(draft, field_name, val)
@@ -154,6 +160,8 @@ async def approve_draft(
     ).scalar_one_or_none()
     if draft is None:
         raise HTTPException(status_code=404, detail="Outreach draft not found")
+    if draft.status != "draft":
+        raise HTTPException(status_code=400, detail=f"Only draft messages can be approved (current status: {draft.status})")
 
     now = datetime.now(timezone.utc)
     draft.status = "approved"
@@ -161,8 +169,16 @@ async def approve_draft(
     draft.approved_at = now
 
     if draft.lead_id:
-        lead = (await db.execute(select(Lead).where(Lead.id == draft.lead_id))).scalar_one_or_none()
-        if lead and lead.pipeline_stage in {"discovered", "research_completed", "qualified", "decision_maker_identified", "outreach_drafted"}:
+        lead = (
+            await db.execute(select(Lead).where(Lead.id == draft.lead_id, Lead.team_id == ctx.team.id))
+        ).scalar_one_or_none()
+        if lead and lead.pipeline_stage in {
+            "discovered",
+            "research_completed",
+            "qualified",
+            "decision_maker_identified",
+            "outreach_drafted",
+        }:
             lead.pipeline_stage = "outreach_approved"
 
     db.add(
@@ -198,8 +214,11 @@ async def mark_draft_sent(
     ).scalar_one_or_none()
     if draft is None:
         raise HTTPException(status_code=404, detail="Outreach draft not found")
-    if draft.status == "draft":
-        raise HTTPException(status_code=400, detail="Outreach draft must be approved before marking as sent")
+    if draft.status != "approved":
+        raise HTTPException(
+            status_code=400,
+            detail=f"Outreach draft must be in 'approved' status before marking as sent (current status: {draft.status})",
+        )
 
     now = datetime.now(timezone.utc)
     draft.status = "sent_manual"
@@ -207,7 +226,9 @@ async def mark_draft_sent(
     draft.follow_up_due_at = now + timedelta(days=follow_up_days)
 
     if draft.lead_id:
-        lead = (await db.execute(select(Lead).where(Lead.id == draft.lead_id))).scalar_one_or_none()
+        lead = (
+            await db.execute(select(Lead).where(Lead.id == draft.lead_id, Lead.team_id == ctx.team.id))
+        ).scalar_one_or_none()
         if lead:
             lead.pipeline_stage = "contacted"
             lead.last_contacted_at = now
@@ -255,13 +276,20 @@ async def log_reply(
     ).scalar_one_or_none()
     if draft is None:
         raise HTTPException(status_code=404, detail="Outreach draft not found")
+    if draft.status not in {"sent_manual", "replied"}:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Replies can only be logged after a draft has been marked sent (current status: {draft.status})",
+        )
 
     now = datetime.now(timezone.utc)
     draft.status = "replied"
     draft.reply_sentiment = payload.sentiment
 
     if draft.lead_id:
-        lead = (await db.execute(select(Lead).where(Lead.id == draft.lead_id))).scalar_one_or_none()
+        lead = (
+            await db.execute(select(Lead).where(Lead.id == draft.lead_id, Lead.team_id == ctx.team.id))
+        ).scalar_one_or_none()
         if lead:
             lead.pipeline_stage = "meeting_scheduled" if payload.meeting_booked else "replied"
 

@@ -1,4 +1,4 @@
-"""Real-data Analytics Dashboard, Acquisition Reports, and CSV Exports."""
+"""Real-data Analytics Dashboard, Acquisition Reports, and CSV-injection-safe Exports."""
 
 import csv
 import io
@@ -10,13 +10,27 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.deps import AuthContext, get_current_context
+from app.core.url_safety import sanitize_csv_cell
 from app.db.session import get_db
+from app.models.auth import ScoringConfig
 from app.models.company import Company
 from app.models.crm import Contact, Lead
 from app.models.outreach import OutreachActivity, OutreachDraft
 from app.schemas.integrations import DashboardMetricsResponse
 
 router = APIRouter(tags=["Analytics & Reports"])
+
+QUALIFIED_STAGES = {
+    "qualified",
+    "decision_maker_identified",
+    "outreach_drafted",
+    "outreach_approved",
+    "contacted",
+    "replied",
+    "meeting_scheduled",
+    "opportunity",
+    "won",
+}
 
 
 @router.get("/analytics/dashboard", response_model=DashboardMetricsResponse)
@@ -52,33 +66,49 @@ async def get_dashboard_metrics(
     drafts = list(
         (await db.execute(select(OutreachDraft).where(OutreachDraft.team_id == team_id))).scalars().all()
     )
+    meeting_activity_company_ids = set(
+        (
+            await db.execute(
+                select(OutreachActivity.company_id).where(
+                    OutreachActivity.team_id == team_id,
+                    OutreachActivity.activity_type == "meeting_booked",
+                )
+            )
+        ).scalars().all()
+    )
+
+    cfg = (await db.execute(select(ScoringConfig).where(ScoringConfig.team_id == team_id))).scalar_one_or_none()
+    med_threshold = cfg.medium_priority_threshold if cfg else 50
 
     total_companies = len(companies)
-    qualified_stages = {
-        "qualified",
-        "decision_maker_identified",
-        "outreach_drafted",
-        "outreach_approved",
-        "contacted",
-        "replied",
-        "meeting_scheduled",
-        "opportunity",
-        "won",
-    }
-    qualified_leads = sum(1 for l in leads if l.pipeline_stage in qualified_stages or l.is_human_approved)
+    # Count a lead as qualified ONLY if human-approved, explicitly placed in qualified/won/opp/meeting/replied,
+    # or meets the team's medium+ score threshold (never inflate with low-score leads that merely have a contact/draft).
+    confirmed_post_qual_stages = {"qualified", "meeting_scheduled", "opportunity", "won"}
+    qualified_leads_list = [
+        l
+        for l in leads
+        if l.is_human_approved
+        or l.pipeline_stage in confirmed_post_qual_stages
+        or (l.current_score >= med_threshold and l.pipeline_stage in QUALIFIED_STAGES)
+    ]
+    qualified_leads = len(qualified_leads_list)
+    qualified_company_ids = {l.company_id for l in qualified_leads_list}
     high_priority = sum(1 for l in leads if l.priority == "high")
 
     outreach_drafts = len(drafts)
     emails_sent = sum(1 for d in drafts if d.status in {"sent_manual", "replied"})
+    unique_contacted_companies = {d.company_id for d in drafts if d.status in {"sent_manual", "replied"}}
+    unique_replied_companies = {d.company_id for d in drafts if d.status == "replied"}
     replies = sum(1 for d in drafts if d.status == "replied")
     positive_replies = sum(1 for d in drafts if d.status == "replied" and d.reply_sentiment == "positive")
-    meetings = sum(1 for l in leads if l.pipeline_stage in {"meeting_scheduled", "opportunity", "won"})
+    meeting_company_ids = {
+        l.company_id for l in leads if l.pipeline_stage in {"meeting_scheduled", "opportunity", "won"}
+    } | meeting_activity_company_ids
+    meetings = len(meeting_company_ids)
     opportunities = sum(1 for l in leads if l.pipeline_stage in {"opportunity", "won"})
     won_customers = sum(1 for l in leads if l.pipeline_stage == "won")
 
-    # Lead generation over time (by discovery date)
     by_date: Dict[str, Dict[str, Any]] = defaultdict(lambda: {"date": "", "discovered": 0, "qualified": 0})
-    qualified_company_ids = {l.company_id for l in leads if l.pipeline_stage in qualified_stages}
     for comp in companies:
         day = comp.discovered_at.strftime("%Y-%m-%d")
         by_date[day]["date"] = day
@@ -87,18 +117,16 @@ async def get_dashboard_metrics(
             by_date[day]["qualified"] += 1
     lead_gen_series = [by_date[k] for k in sorted(by_date.keys())]
 
-    # Qualification funnel
     funnel = [
         {"stage": "Discovered", "count": total_companies},
         {"stage": "Researched", "count": sum(1 for c in companies if c.research_status == "completed")},
         {"stage": "Qualified", "count": qualified_leads},
-        {"stage": "Contacted", "count": emails_sent},
-        {"stage": "Replied", "count": replies},
+        {"stage": "Contacted", "count": len(unique_contacted_companies)},
+        {"stage": "Replied", "count": len(unique_replied_companies)},
         {"stage": "Meetings", "count": meetings},
         {"stage": "Won", "count": won_customers},
     ]
 
-    # Outreach performance breakdown
     outreach_perf = [
         {"metric": "Drafts", "count": outreach_drafts},
         {"metric": "Approved", "count": sum(1 for d in drafts if d.status in {"approved", "sent_manual", "replied"})},
@@ -107,7 +135,6 @@ async def get_dashboard_metrics(
         {"metric": "Positive", "count": positive_replies},
     ]
 
-    # Industry distribution
     ind_counts: Dict[str, int] = defaultdict(int)
     for c in companies:
         ind_counts[c.industry] += 1
@@ -119,7 +146,7 @@ async def get_dashboard_metrics(
     conversion_rates = {
         "research_to_qualified_pct": pct(qualified_leads, total_companies),
         "sent_to_reply_pct": pct(replies, emails_sent),
-        "reply_to_meeting_pct": pct(meetings, replies),
+        "reply_to_meeting_pct": pct(meetings, max(replies, len(unique_replied_companies))),
         "meeting_to_won_pct": pct(won_customers, meetings),
     }
 
@@ -148,8 +175,11 @@ async def get_reports_summary(
     ctx: AuthContext = Depends(get_current_context),
     db: AsyncSession = Depends(get_db),
 ):
-    """Detailed source, industry, and outreach conversion breakdown for Reports page."""
+    """Detailed source and industry performance using team's configured ScoringConfig threshold."""
     team_id = ctx.team.id
+    cfg = (await db.execute(select(ScoringConfig).where(ScoringConfig.team_id == team_id))).scalar_one_or_none()
+    med_threshold = cfg.medium_priority_threshold if cfg else 50
+
     rows = (
         await db.execute(
             select(Company, Lead)
@@ -171,14 +201,14 @@ async def get_reports_summary(
         by_source[src]["companies"] += 1
         if lead:
             by_source[src]["_scores"].append(lead.current_score)
-            if lead.current_score >= 50 or lead.is_human_approved:
+            if lead.current_score >= med_threshold or lead.is_human_approved or lead.pipeline_stage in QUALIFIED_STAGES:
                 by_source[src]["qualified"] += 1
 
         ind = comp.industry
         by_industry[ind]["industry"] = ind
         by_industry[ind]["companies"] += 1
         if lead:
-            if lead.current_score >= 50 or lead.is_human_approved:
+            if lead.current_score >= med_threshold or lead.is_human_approved or lead.pipeline_stage in QUALIFIED_STAGES:
                 by_industry[ind]["qualified"] += 1
             if lead.pipeline_stage in {"meeting_scheduled", "opportunity", "won"}:
                 by_industry[ind]["meetings"] += 1
@@ -231,17 +261,20 @@ async def export_leads_csv(
     for lead, comp in rows:
         writer.writerow(
             [
-                comp.name,
-                comp.domain,
-                comp.industry,
-                comp.country,
-                comp.discovery_source,
-                comp.research_status,
-                lead.pipeline_stage,
-                lead.current_score,
-                lead.priority,
-                lead.is_human_approved,
-                lead.disqualification_reason or "",
+                sanitize_csv_cell(v)
+                for v in [
+                    comp.name,
+                    comp.domain,
+                    comp.industry,
+                    comp.country,
+                    comp.discovery_source,
+                    comp.research_status,
+                    lead.pipeline_stage,
+                    lead.current_score,
+                    lead.priority,
+                    lead.is_human_approved,
+                    lead.disqualification_reason or "",
+                ]
             ]
         )
 
@@ -249,6 +282,48 @@ async def export_leads_csv(
         content=buf.getvalue(),
         media_type="text/csv",
         headers={"Content-Disposition": "attachment; filename=ramain_leads_report.csv"},
+    )
+
+
+@router.get("/reports/export/companies.csv")
+async def export_companies_csv(
+    ctx: AuthContext = Depends(get_current_context),
+    db: AsyncSession = Depends(get_db),
+):
+    rows = (
+        await db.execute(
+            select(Company)
+            .where(Company.team_id == ctx.team.id, Company.is_deleted.is_(False))
+            .order_by(Company.discovered_at.desc())
+        )
+    ).scalars().all()
+
+    buf = io.StringIO()
+    writer = csv.writer(buf)
+    writer.writerow(["name", "website", "domain", "industry", "country", "location", "employee_count", "source", "research_status", "discovered_at"])
+    for c in rows:
+        writer.writerow(
+            [
+                sanitize_csv_cell(v)
+                for v in [
+                    c.name,
+                    c.website,
+                    c.domain,
+                    c.industry,
+                    c.country,
+                    c.location or "",
+                    c.employee_count or "",
+                    c.discovery_source,
+                    c.research_status,
+                    c.discovered_at.isoformat(),
+                ]
+            ]
+        )
+
+    return Response(
+        content=buf.getvalue(),
+        media_type="text/csv",
+        headers={"Content-Disposition": "attachment; filename=ramain_companies_report.csv"},
     )
 
 
@@ -272,13 +347,16 @@ async def export_outreach_csv(
     for draft, comp_name in rows:
         writer.writerow(
             [
-                comp_name,
-                draft.subject,
-                draft.status,
-                draft.reply_sentiment or "",
-                draft.generation_method,
-                draft.sent_at.isoformat() if draft.sent_at else "",
-                draft.created_at.isoformat(),
+                sanitize_csv_cell(v)
+                for v in [
+                    comp_name,
+                    draft.subject,
+                    draft.status,
+                    draft.reply_sentiment or "",
+                    draft.generation_method,
+                    draft.sent_at.isoformat() if draft.sent_at else "",
+                    draft.created_at.isoformat(),
+                ]
             ]
         )
 

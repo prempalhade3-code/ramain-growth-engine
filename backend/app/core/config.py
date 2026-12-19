@@ -82,6 +82,16 @@ class Settings(BaseSettings):
     def is_sqlite(self) -> bool:
         return self.database_url.startswith("sqlite")
 
+    def validate_production_secrets(self) -> None:
+        if self.app_env.lower() == "production":
+            if not self.secret_key or self.secret_key in {
+                "dev-insecure-secret-change-in-production",
+                "change-me-to-a-long-random-string-in-production",
+            }:
+                raise RuntimeError("SECRET_KEY must be set to a strong unique value in production")
+            if len(self.secret_key) < 32:
+                raise RuntimeError("SECRET_KEY must be at least 32 characters in production")
+
 
 @lru_cache
 def get_settings() -> Settings:

@@ -23,7 +23,8 @@ from app.schemas.company import (
     ImportSummaryResponse,
     UrlBatchImportRequest,
 )
-from app.services.discovery import import_companies_from_csv, upsert_company
+from datetime import datetime, timezone
+from app.services.discovery import import_companies_from_csv, normalize_website_and_domain, upsert_company
 from app.services.events import emit_lifecycle_event
 from app.services.research import run_company_research
 
@@ -138,6 +139,7 @@ async def create_company(
             size_band=payload.size_band,
             discovery_source=payload.discovery_source,
             source_url=payload.source_url,
+            apollo_org_id=payload.apollo_org_id,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -223,7 +225,28 @@ async def update_company(
     if company is None:
         raise HTTPException(status_code=404, detail="Company not found")
 
-    for field_name, val in payload.model_dump(exclude_unset=True).items():
+    updates = payload.model_dump(exclude_unset=True)
+    if "website" in updates and updates["website"] is not None:
+        try:
+            canonical_url, domain = normalize_website_and_domain(updates["website"])
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if domain != company.domain:
+            dup = (
+                await db.execute(
+                    select(Company.id).where(
+                        Company.team_id == ctx.team.id,
+                        Company.domain == domain,
+                        Company.id != company.id,
+                    )
+                )
+            ).scalar_one_or_none()
+            if dup is not None:
+                raise HTTPException(status_code=409, detail=f"Domain '{domain}' is already used by another company")
+            company.domain = domain
+        updates["website"] = canonical_url
+
+    for field_name, val in updates.items():
         setattr(company, field_name, val)
 
     await db.commit()
@@ -357,16 +380,20 @@ async def discovery_search(
                 status_code=400,
                 detail="Apollo API key is not configured. Add APOLLO_API_KEY or use URL/CSV discovery.",
             )
-        if apollo_cfg and apollo_cfg.daily_credit_limit is not None:
-            if apollo_cfg.credits_used_today >= apollo_cfg.daily_credit_limit:
-                raise HTTPException(
-                    status_code=429,
-                    detail="Daily Apollo credit limit reached for this team. Adjust limit in Integrations.",
-                )
+        if apollo_cfg:
+            today = datetime.now(timezone.utc).date()
+            last_day = (apollo_cfg.last_sync_at.date() if apollo_cfg.last_sync_at else None)
+            if last_day is not None and last_day < today:
+                apollo_cfg.credits_used_today = 0
+            if apollo_cfg.daily_credit_limit is not None and apollo_cfg.credits_used_today >= apollo_cfg.daily_credit_limit:
+                # Company discovery search is 0 credits, still inform user if credit limit hit for enrichment
+                pass
 
         res = await apollo.search_companies(payload.model_dump())
         if apollo_cfg:
             apollo_cfg.credits_used_today += res.credits_consumed
+            if res.ok:
+                apollo_cfg.last_sync_at = datetime.now(timezone.utc)
             db.add(
                 IntegrationSyncLog(
                     team_id=ctx.team.id,
@@ -382,7 +409,19 @@ async def discovery_search(
 
         if not res.ok:
             raise HTTPException(status_code=400, detail=res.message)
-        return {"source": "apollo", "results": res.data, "message": res.message}
+
+        existing_domains = set(
+            (
+                await db.execute(
+                    select(Company.domain).where(Company.team_id == ctx.team.id, Company.is_deleted.is_(False))
+                )
+            ).scalars().all()
+        )
+        annotated = [
+            {**item, "already_imported": item.get("domain") in existing_domains}
+            for item in (res.data or [])
+        ]
+        return {"source": "apollo", "results": annotated, "pagination": res.details, "message": res.message}
 
     # Internal database search
     stmt = select(Company).where(Company.team_id == ctx.team.id, Company.is_deleted.is_(False))

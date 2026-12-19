@@ -1,6 +1,7 @@
 """Authentication, team RBAC, ICP configuration, and notification preference routes."""
 
 import re
+import secrets
 import uuid
 from datetime import datetime, timezone
 from typing import List
@@ -12,7 +13,12 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.deps import AuthContext, get_current_context, require_roles
 from app.core.rate_limit import auth_rate_limiter
-from app.core.security import create_access_token, decode_token, hash_password, verify_password
+from app.core.security import (
+    create_access_token,
+    decode_supabase_token,
+    hash_password,
+    verify_password,
+)
 from app.db.session import get_db
 from app.models.auth import ICPProfile, ScoringConfig, Team, TeamMember, User
 from app.models.system import Notification
@@ -137,7 +143,7 @@ async def exchange_supabase_token(
 ):
     """Verify a Supabase Auth JWT and provision/return local User + Team session."""
     try:
-        claims = decode_token(payload.access_token)
+        claims = decode_supabase_token(payload.access_token)
     except jwt.PyJWTError as exc:
         raise HTTPException(status_code=401, detail="Invalid Supabase JWT") from exc
 
@@ -146,8 +152,25 @@ async def exchange_supabase_token(
     if not supabase_uid or not email:
         raise HTTPException(status_code=400, detail="Supabase token missing sub or email")
 
-    res = await db.execute(select(User).where((User.supabase_uid == supabase_uid) | (User.email == email)))
+    # Match strictly by supabase_uid first to prevent account takeover via unverified email claims
+    res = await db.execute(select(User).where(User.supabase_uid == supabase_uid))
     user = res.scalar_one_or_none()
+
+    if user is None:
+        email_conflict = await db.execute(select(User).where(User.email == email))
+        existing_local = email_conflict.scalar_one_or_none()
+        if existing_local is not None:
+            app_meta = claims.get("app_metadata") or {}
+            email_confirmed = bool(
+                claims.get("email_verified") or app_meta.get("provider") in {"google", "github"}
+            )
+            if not email_confirmed:
+                raise HTTPException(
+                    status_code=403,
+                    detail="Cannot link unverified Supabase email to an existing local account",
+                )
+            user = existing_local
+            user.supabase_uid = supabase_uid
 
     if user is None:
         user = User(
@@ -236,20 +259,25 @@ async def invite_team_member(
 ):
     existing_user_res = await db.execute(select(User).where(User.email == payload.email.lower()))
     user = existing_user_res.scalar_one_or_none()
-    if user is None:
-        user = User(
-            email=payload.email.lower(),
-            full_name=payload.full_name,
-            password_hash=hash_password(payload.password or "ChangeMe123!"),
+    if user is not None:
+        # Prevent cross-tenant account hijacking: reject attaching an existing account from another team
+        other_tm = await db.execute(select(TeamMember).where(TeamMember.user_id == user.id))
+        memberships = list(other_tm.scalars().all())
+        if any(m.team_id == ctx.team.id for m in memberships):
+            raise HTTPException(status_code=400, detail="User is already a member of this team")
+        raise HTTPException(
+            status_code=409,
+            detail="An account with this email already belongs to another workspace and cannot be silently attached.",
         )
-        db.add(user)
-        await db.flush()
 
-    existing_tm = await db.execute(
-        select(TeamMember).where(TeamMember.team_id == ctx.team.id, TeamMember.user_id == user.id)
+    generated_password = payload.password if payload.password and payload.password != "ChangeMe123!" else secrets.token_urlsafe(16)
+    user = User(
+        email=payload.email.lower(),
+        full_name=payload.full_name.strip(),
+        password_hash=hash_password(generated_password),
     )
-    if existing_tm.scalar_one_or_none() is not None:
-        raise HTTPException(status_code=400, detail="User is already a member of this team")
+    db.add(user)
+    await db.flush()
 
     tm = TeamMember(team_id=ctx.team.id, user_id=user.id, role=payload.role)
     db.add(tm)

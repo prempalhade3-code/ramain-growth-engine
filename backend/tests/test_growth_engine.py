@@ -173,7 +173,7 @@ async def test_public_research_evidence_scoring_and_outreach_flow(client: httpx.
             <html><head><title>Apex Underwriting</title></head><body>
               <a href="/careers">Careers</a>
               <a href="/leadership">Leadership</a>
-              <p>Our underwriting teams handle thousands of policy applications across multiple carrier portals and legacy software every month.</p>
+              <p>Our underwriting teams handle thousands of applications and claims processing across multiple carrier portals and legacy software every month.</p>
               <p>Staff perform manual data entry and spreadsheet reconciliation between broker submissions and carrier systems.</p>
             </body></html>
             """,
@@ -319,7 +319,7 @@ async def test_integrations_hubspot_sync_and_apollo_error_handling(client: httpx
     monkeypatch.setenv("APOLLO_API_KEY", "fake-apollo-test-key")
     get_settings.cache_clear()
 
-    respx.post("https://api.apollo.io/api/v1/mixed_people/search").mock(
+    respx.post("https://api.apollo.io/api/v1/mixed_people/api_search").mock(
         return_value=httpx.Response(403, json={"error": "Plan upgrade required"})
     )
     apollo_403 = await client.post(
@@ -345,6 +345,9 @@ async def test_integrations_hubspot_sync_and_apollo_error_handling(client: httpx
     )
     respx.post("https://api.hubapi.com/crm/v3/objects/contacts").mock(
         return_value=httpx.Response(201, json={"id": "hs-cont-501"})
+    )
+    respx.post("https://api.hubapi.com/crm/v3/associations/contacts/companies/batch/create").mock(
+        return_value=httpx.Response(201, json={"results": []})
     )
 
     hs_sync = await client.post(

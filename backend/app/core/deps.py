@@ -10,7 +10,7 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.security import decode_token
+from app.core.security import decode_supabase_token, decode_token
 from app.db.session import get_db
 from app.models.auth import Team, TeamMember, User
 
@@ -28,40 +28,41 @@ async def get_current_context(
     credentials: HTTPAuthorizationCredentials | None = Depends(bearer_scheme),
     db: AsyncSession = Depends(get_db),
 ) -> AuthContext:
-    """Authenticate Bearer JWT and resolve active user, team, and role."""
+    """Authenticate Bearer JWT (local or Supabase) and resolve active user, team, and role."""
     if not credentials or not credentials.credentials:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Missing authorization bearer token",
         )
 
+    token = credentials.credentials
+    is_supabase = False
     try:
-        payload = decode_token(credentials.credentials)
-    except jwt.PyJWTError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Invalid or expired authentication token",
-        ) from exc
+        payload = decode_token(token)
+    except jwt.PyJWTError:
+        try:
+            payload = decode_supabase_token(token)
+            is_supabase = True
+        except jwt.PyJWTError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Invalid or expired authentication token",
+            ) from exc
 
     sub = payload.get("sub")
-    email = payload.get("email")
     if not sub:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Token missing subject")
 
     user: User | None = None
-    try:
-        user_uuid = uuid.UUID(str(sub))
-        result = await db.execute(select(User).where(User.id == user_uuid))
-        user = result.scalar_one_or_none()
-    except ValueError:
-        user = None
-
-    if user is None and sub:
+    if is_supabase:
         result = await db.execute(select(User).where(User.supabase_uid == str(sub)))
         user = result.scalar_one_or_none()
-
-    if user is None and email:
-        result = await db.execute(select(User).where(User.email == email))
+    else:
+        try:
+            user_uuid = uuid.UUID(str(sub))
+        except ValueError as exc:
+            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid token subject") from exc
+        result = await db.execute(select(User).where(User.id == user_uuid))
         user = result.scalar_one_or_none()
 
     if user is None or not user.is_active:
@@ -69,11 +70,13 @@ async def get_current_context(
 
     team_id_claim = payload.get("team_id")
     membership_stmt = select(TeamMember).where(TeamMember.user_id == user.id)
-    if team_id_claim:
+    if not is_supabase:
+        if not team_id_claim:
+            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Token missing team context")
         try:
             membership_stmt = membership_stmt.where(TeamMember.team_id == uuid.UUID(str(team_id_claim)))
-        except ValueError:
-            pass
+        except ValueError as exc:
+            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid team context") from exc
 
     membership_res = await db.execute(membership_stmt.limit(1))
     membership = membership_res.scalar_one_or_none()

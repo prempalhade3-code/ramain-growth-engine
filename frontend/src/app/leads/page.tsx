@@ -17,18 +17,31 @@ export default function LeadsPage() {
   const qc = useQueryClient();
   const [search, setSearch] = useState("");
   const [priority, setPriority] = useState("");
+  const [industry, setIndustry] = useState("");
+  const [page, setPage] = useState(1);
   const [selectedLead, setSelectedLead] = useState<Lead | null>(null);
   const [overrideScore, setOverrideScore] = useState("");
   const [overrideReason, setOverrideReason] = useState("");
+  const [errMsg, setErrMsg] = useState<string | null>(null);
 
   const { data: leadsPage, isLoading } = useQuery({
-    queryKey: ["leads", search, priority],
+    queryKey: ["leads", search, priority, industry, page],
     queryFn: () => {
-      const p = new URLSearchParams({ page_size: "50" });
+      const p = new URLSearchParams({ page: String(page), page_size: "25" });
       if (search) p.set("search", search);
       if (priority) p.set("priority", priority);
+      if (industry) p.set("industry", industry);
       return apiFetch<PaginatedResponse<Lead>>(`/leads?${p.toString()}`);
     },
+  });
+
+  const { data: scoreHistory } = useQuery({
+    queryKey: ["lead-score-history", selectedLead?.id],
+    enabled: Boolean(selectedLead?.id),
+    queryFn: () =>
+      apiFetch<Array<{ id: string; total_score: number; priority: string; is_override: boolean; override_reason?: string; scored_at: string }>>(
+        `/leads/${selectedLead!.id}/score-history`
+      ),
   });
 
   const approveMutation = useMutation({
@@ -40,7 +53,11 @@ export default function LeadsPage() {
           disqualification_reason: approved ? undefined : "Not aligned with RamAIn ICP",
         }),
       }),
-    onSuccess: () => qc.invalidateQueries({ queryKey: ["leads"] }),
+    onSuccess: () => {
+      setErrMsg(null);
+      qc.invalidateQueries({ queryKey: ["leads"] });
+    },
+    onError: (e: Error) => setErrMsg(e.message),
   });
 
   const overrideMutation = useMutation({
@@ -50,18 +67,24 @@ export default function LeadsPage() {
         body: JSON.stringify({ score: Number(overrideScore), reason: overrideReason }),
       }),
     onSuccess: (updated) => {
+      setErrMsg(null);
       setSelectedLead(updated);
       setOverrideReason("");
       qc.invalidateQueries({ queryKey: ["leads"] });
+      qc.invalidateQueries({ queryKey: ["lead-score-history", updated.id] });
     },
+    onError: (e: Error) => setErrMsg(e.message),
   });
 
   const recalcMutation = useMutation({
     mutationFn: (id: string) => apiFetch<Lead>(`/leads/${id}/recalculate?reset_override=true`, { method: "POST" }),
     onSuccess: (updated) => {
+      setErrMsg(null);
       setSelectedLead(updated);
       qc.invalidateQueries({ queryKey: ["leads"] });
+      qc.invalidateQueries({ queryKey: ["lead-score-history", updated.id] });
     },
+    onError: (e: Error) => setErrMsg(e.message),
   });
 
   return (
@@ -76,7 +99,14 @@ export default function LeadsPage() {
             value={search}
             onChange={(e) => setSearch(e.target.value)}
           />
-          <Select className="w-40" value={priority} onChange={(e) => setPriority(e.target.value)}>
+          <Select className="w-44" value={industry} onChange={(e) => { setIndustry(e.target.value); setPage(1); }}>
+            <option value="">All Industries</option>
+            <option value="Insurance">Insurance</option>
+            <option value="Financial Services">Financial Services</option>
+            <option value="Pharma & Healthcare Operations">Pharma & Healthcare</option>
+            <option value="Enterprise Operations">Enterprise Ops</option>
+          </Select>
+          <Select className="w-40" value={priority} onChange={(e) => { setPriority(e.target.value); setPage(1); }}>
             <option value="">All Priorities</option>
             <option value="high">High (75–100)</option>
             <option value="medium">Medium (50–74)</option>
@@ -85,6 +115,10 @@ export default function LeadsPage() {
         </div>
       }
     >
+      <div className="space-y-4">
+      {errMsg && (
+        <div className="rounded-md border border-rose-200 bg-rose-50 px-4 py-2 text-xs text-rose-700">{errMsg}</div>
+      )}
       <div className="grid gap-4 lg:grid-cols-3">
         <Card className="lg:col-span-2">
           <CardHeader>
@@ -267,10 +301,26 @@ export default function LeadsPage() {
                     </Button>
                   </div>
                 </div>
+
+                {scoreHistory && scoreHistory.length > 0 && (
+                  <div className="space-y-1.5 border-t border-border pt-3">
+                    <div className="font-semibold">Score Audit History</div>
+                    {scoreHistory.slice(0, 5).map((h) => (
+                      <div key={h.id} className="rounded border border-border p-2 text-[11px]">
+                        <div className="flex justify-between font-medium">
+                          <span>{h.total_score} ({h.priority})</span>
+                          <span>{h.is_override ? "override" : "auto"}</span>
+                        </div>
+                        {h.override_reason && <div className="text-muted-foreground">{h.override_reason}</div>}
+                      </div>
+                    ))}
+                  </div>
+                )}
               </div>
             )}
           </CardContent>
         </Card>
+      </div>
       </div>
     </AppShell>
   );

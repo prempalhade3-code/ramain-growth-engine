@@ -59,7 +59,7 @@ class InviteMemberRequest(BaseModel):
     email: EmailStr
     full_name: str = Field(min_length=2, max_length=200)
     role: str = Field(default="sdr", pattern="^(admin|growth_lead|sdr|viewer)$")
-    password: Optional[str] = Field(default="ChangeMe123!", min_length=8)
+    password: Optional[str] = Field(default=None, min_length=8, max_length=128)
 
 
 class UpdateMemberRoleRequest(BaseModel):

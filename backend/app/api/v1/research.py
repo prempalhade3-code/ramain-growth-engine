@@ -10,6 +10,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.deps import AuthContext, get_current_context, require_roles
+from app.core.url_safety import validate_public_http_url
 from app.db.session import AsyncSessionLocal, get_db
 from app.models.company import Company, Evidence, OperationalSignal, ResearchJob
 from app.schemas.company import (
@@ -158,39 +159,64 @@ async def add_manual_evidence(
     if company is None:
         raise HTTPException(status_code=404, detail="Company not found")
 
+    try:
+        validate_public_http_url(payload.source_url, allow_localhost=False)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
     now = datetime.now(timezone.utc)
     content_hash = hashlib.sha256(f"{company.id}:{payload.excerpt}".encode("utf-8")).hexdigest()
-    ev = Evidence(
-        team_id=ctx.team.id,
-        company_id=company.id,
-        source_url=payload.source_url,
-        page_type=payload.page_type,
-        observed_fact=payload.observed_fact,
-        excerpt=payload.excerpt,
-        extraction_method="manual_entry",
-        content_hash=content_hash,
-        observed_at=now,
-    )
-    db.add(ev)
-    await db.flush()
+    existing_ev = (
+        await db.execute(
+            select(Evidence).where(Evidence.company_id == company.id, Evidence.content_hash == content_hash)
+        )
+    ).scalar_one_or_none()
+    if existing_ev is not None:
+        ev = existing_ev
+    else:
+        ev = Evidence(
+            team_id=ctx.team.id,
+            company_id=company.id,
+            source_url=payload.source_url,
+            page_type=payload.page_type,
+            observed_fact=payload.observed_fact,
+            excerpt=payload.excerpt,
+            extraction_method="manual_entry",
+            content_hash=content_hash,
+            observed_at=now,
+        )
+        db.add(ev)
+        await db.flush()
 
     if payload.reanalyze_signals:
         matched = analyze_sentences_for_signals([payload.excerpt], payload.source_url, payload.page_type)
         for item in matched:
-            db.add(
-                OperationalSignal(
-                    team_id=ctx.team.id,
-                    company_id=company.id,
-                    evidence_id=ev.id,
-                    signal_category=str(item["signal_category"]),
-                    possible_problem=str(item["possible_problem"]),
-                    ramain_use_case=str(item["ramain_use_case"]),
-                    confidence_level=str(item["confidence_level"]),
-                    confidence_score=float(item["confidence_score"]),
-                    analysis_method="deterministic_nlp",
-                    analyzed_at=now,
+            sig_cat = str(item["signal_category"])
+            existing_sig = (
+                await db.execute(
+                    select(OperationalSignal.id).where(
+                        OperationalSignal.company_id == company.id,
+                        OperationalSignal.evidence_id == ev.id,
+                        OperationalSignal.signal_category == sig_cat,
+                    )
                 )
-            )
+            ).scalar_one_or_none()
+            if existing_sig is None:
+                db.add(
+                    OperationalSignal(
+                        team_id=ctx.team.id,
+                        company_id=company.id,
+                        evidence_id=ev.id,
+                        signal_category=sig_cat,
+                        possible_problem=str(item["possible_problem"]),
+                        ramain_use_case=str(item["ramain_use_case"]),
+                        confidence_level=str(item["confidence_level"]),
+                        confidence_score=float(item["confidence_score"]),
+                        analysis_method="deterministic_pattern",
+                        missing_information=str(item["missing_information"]),
+                        analyzed_at=now,
+                    )
+                )
         if company.research_status == "pending":
             company.research_status = "completed"
         await recalculate_lead_score(db=db, team_id=ctx.team.id, company_id=company.id, actor_user_id=ctx.user.id)

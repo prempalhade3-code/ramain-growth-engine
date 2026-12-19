@@ -1,4 +1,12 @@
-"""Apollo.io official REST API adapter with credit guard and free-tier fallback."""
+"""Apollo.io official REST API adapter (2025/2026 endpoints, credit-guarded).
+
+Uses official Apollo REST endpoints:
+- GET  /api/v1/auth/health
+- POST /api/v1/mixed_companies/search    (0 credits - discovery preview)
+- POST /api/v1/mixed_people/api_search   (0 credits - replaces deprecated mixed_people/search; returns obfuscated last names & IDs)
+- POST /api/v1/people/bulk_match         (credit-consuming - selective contact reveal)
+- GET  /api/v1/organizations/enrich      (credit-consuming - selective org enrichment)
+"""
 
 from typing import Any, Dict, List, Optional
 
@@ -6,6 +14,16 @@ from app.core.config import get_settings
 from app.integrations.base import AdapterResult, BaseIntegrationAdapter
 
 APOLLO_BASE_URL = "https://api.apollo.io/api/v1"
+
+SIZE_BAND_MAP: Dict[str, str] = {
+    "1-50": "1,50",
+    "51-200": "51,200",
+    "201-500": "201,500",
+    "501-1000": "501,1000",
+    "1001-5000": "1001,5000",
+    "1001+": "1001,100000",
+    "5000+": "5001,100000",
+}
 
 
 class ApolloAdapter(BaseIntegrationAdapter):
@@ -36,10 +54,18 @@ class ApolloAdapter(BaseIntegrationAdapter):
                 "GET", f"{APOLLO_BASE_URL}/auth/health", headers=self._headers()
             )
             if resp.status_code == 200:
+                body = resp.json()
+                is_logged_in = body.get("is_logged_in", True)
+                if not is_logged_in:
+                    return AdapterResult(
+                        ok=False,
+                        error_code="401",
+                        message="Apollo API key responded but is not authenticated (is_logged_in=false).",
+                    )
                 return AdapterResult(
                     ok=True,
                     message="Connected to Apollo API.",
-                    data=resp.json(),
+                    data=body,
                 )
             if resp.status_code in {401, 403}:
                 return AdapterResult(
@@ -59,14 +85,26 @@ class ApolloAdapter(BaseIntegrationAdapter):
         if not self.api_key:
             return AdapterResult(ok=False, message="Apollo API key is missing.")
 
+        per_page = min(max(int(query.get("per_page", 25)), 1), 100)
+        page = max(int(query.get("page", 1)), 1)
         payload: Dict[str, Any] = {
-            "page": query.get("page", 1),
-            "per_page": min(int(query.get("per_page", 25)), 25),
+            "page": page,
+            "per_page": per_page,
         }
-        if query.get("keywords"):
-            payload["q_organization_keyword_tags"] = query["keywords"]
+        keywords = list(query.get("keywords") or [])
+        if query.get("industry"):
+            # Include industry term in keyword tags if not already present (tag IDs differ per Apollo taxonomy)
+            ind_kw = str(query["industry"]).lower()
+            if ind_kw not in {k.lower() for k in keywords}:
+                keywords.append(query["industry"])
+        if keywords:
+            payload["q_organization_keyword_tags"] = keywords
         if query.get("country"):
             payload["organization_locations"] = [query["country"]]
+        if query.get("size_band") and query["size_band"] in SIZE_BAND_MAP:
+            payload["organization_num_employees_ranges"] = [SIZE_BAND_MAP[query["size_band"]]]
+        if query.get("organization_name"):
+            payload["q_organization_name"] = query["organization_name"]
 
         try:
             resp = await self._request_with_retry(
@@ -91,6 +129,7 @@ class ApolloAdapter(BaseIntegrationAdapter):
 
             body = resp.json()
             orgs = body.get("organizations") or body.get("accounts") or []
+            pagination = body.get("pagination") or {}
             normalized = []
             for org in orgs:
                 domain = org.get("primary_domain") or org.get("website_url")
@@ -100,6 +139,7 @@ class ApolloAdapter(BaseIntegrationAdapter):
                     {
                         "name": org.get("name") or domain,
                         "website": org.get("website_url") or f"https://{domain}",
+                        "domain": str(domain).lower().removeprefix("https://").removeprefix("http://").removeprefix("www.").split("/")[0],
                         "industry": org.get("industry") or query.get("industry") or "Other",
                         "country": org.get("country") or query.get("country") or "United States",
                         "location": ", ".join(filter(None, [org.get("city"), org.get("state")])) or None,
@@ -110,30 +150,39 @@ class ApolloAdapter(BaseIntegrationAdapter):
                 )
             return AdapterResult(
                 ok=True,
-                message=f"Retrieved {len(normalized)} companies from Apollo.",
+                message=f"Retrieved {len(normalized)} companies from Apollo (0-credit discovery search).",
                 data=normalized,
-                credits_consumed=1,
+                credits_consumed=0,
+                details={
+                    "page": pagination.get("page", page),
+                    "per_page": pagination.get("per_page", per_page),
+                    "total_entries": pagination.get("total_entries", len(normalized)),
+                    "total_pages": pagination.get("total_pages", 1),
+                },
             )
         except Exception as exc:
             return AdapterResult(ok=False, message=f"Apollo company search failed: {exc}")
 
     async def search_contacts(self, query: Dict[str, Any]) -> AdapterResult:
+        """Uses Apollo's current 0-credit mixed_people/api_search endpoint (replaces deprecated mixed_people/search)."""
         if not self.api_key:
             return AdapterResult(ok=False, message="Apollo API key is missing.")
 
         payload: Dict[str, Any] = {
-            "page": query.get("page", 1),
-            "per_page": min(int(query.get("per_page", 10)), 25),
+            "page": max(int(query.get("page", 1)), 1),
+            "per_page": min(max(int(query.get("per_page", 10)), 1), 100),
         }
         if query.get("domain"):
             payload["q_organization_domains"] = query["domain"]
         if query.get("titles"):
             payload["person_titles"] = query["titles"]
+        if query.get("seniorities"):
+            payload["person_seniorities"] = query["seniorities"]
 
         try:
             resp = await self._request_with_retry(
                 "POST",
-                f"{APOLLO_BASE_URL}/mixed_people/search",
+                f"{APOLLO_BASE_URL}/mixed_people/api_search",
                 headers=self._headers(),
                 json_body=payload,
             )
@@ -154,13 +203,16 @@ class ApolloAdapter(BaseIntegrationAdapter):
             people = resp.json().get("people") or []
             contacts: List[Dict[str, Any]] = []
             for p in people:
-                name = p.get("name") or f"{p.get('first_name', '')} {p.get('last_name', '')}".strip()
+                first_name = p.get("first_name") or ""
+                last_name = p.get("last_name") or p.get("last_name_obfuscated") or ""
+                name = p.get("name") or f"{first_name} {last_name}".strip()
                 if not name:
                     continue
                 email = p.get("email")
                 # Never mark placeholder/locked emails as verified
                 if email and "email_not_unlocked" in email:
                     email = None
+                is_obfuscated = bool(p.get("last_name_obfuscated") and not p.get("last_name"))
                 contacts.append(
                     {
                         "full_name": name,
@@ -168,17 +220,55 @@ class ApolloAdapter(BaseIntegrationAdapter):
                         "email": email,
                         "public_profile_url": p.get("linkedin_url"),
                         "apollo_person_id": p.get("id"),
-                        "verification_status": "source_verified" if email else "unverified",
+                        "verification_status": "source_verified" if (email and not is_obfuscated) else "unverified",
+                        "obfuscated": is_obfuscated,
                     }
                 )
             return AdapterResult(
                 ok=True,
-                message=f"Retrieved {len(contacts)} decision-makers from Apollo.",
+                message=f"Retrieved {len(contacts)} decision-makers from Apollo api_search (0 credits; run selective reveal for verified emails).",
                 data=contacts,
-                credits_consumed=1,
+                credits_consumed=0,
             )
         except Exception as exc:
             return AdapterResult(ok=False, message=f"Apollo contact search failed: {exc}")
+
+    async def enrich_people_bulk(self, person_ids: List[str]) -> AdapterResult:
+        """Selectively reveal unmasked names & business emails via /people/bulk_match (consumes credits)."""
+        if not self.api_key:
+            return AdapterResult(ok=False, message="Apollo API key is missing.")
+        clean_ids = [pid for pid in person_ids if pid][:10]
+        if not clean_ids:
+            return AdapterResult(ok=False, message="No valid Apollo person IDs provided.")
+        try:
+            resp = await self._request_with_retry(
+                "POST",
+                f"{APOLLO_BASE_URL}/people/bulk_match",
+                headers=self._headers(),
+                json_body={"details": [{"id": pid} for pid in clean_ids], "reveal_personal_emails": False},
+            )
+            if resp.status_code in {402, 403}:
+                return AdapterResult(
+                    ok=False,
+                    unsupported=True,
+                    error_code=str(resp.status_code),
+                    message="Apollo bulk_match reveal requires sufficient credits or a higher API plan.",
+                )
+            if resp.status_code != 200:
+                return AdapterResult(
+                    ok=False,
+                    error_code=str(resp.status_code),
+                    message=f"Apollo bulk_match returned HTTP {resp.status_code}.",
+                )
+            matches = resp.json().get("matches") or []
+            return AdapterResult(
+                ok=True,
+                message=f"Revealed {len(matches)} contact(s) via Apollo bulk_match.",
+                data=matches,
+                credits_consumed=len(matches),
+            )
+        except Exception as exc:
+            return AdapterResult(ok=False, message=f"Apollo bulk_match failed: {exc}")
 
     async def enrich_company(self, domain: str) -> AdapterResult:
         if not self.api_key:

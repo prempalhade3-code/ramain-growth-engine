@@ -11,6 +11,7 @@ RETURNS boolean
 LANGUAGE sql
 STABLE
 SECURITY DEFINER
+SET search_path = public
 AS $$
   SELECT EXISTS (
     SELECT 1
@@ -30,7 +31,8 @@ CREATE INDEX IF NOT EXISTS idx_evidence_fts
   ON public.evidence
   USING GIN (to_tsvector('english', coalesce(observed_fact, '') || ' ' || coalesce(excerpt, '')));
 
--- Enable Row Level Security on all tenant-scoped tables
+-- Enable Row Level Security on all tables including public.users
+ALTER TABLE public.users ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.teams ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.team_members ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.icp_profiles ENABLE ROW LEVEL SECURITY;
@@ -77,6 +79,10 @@ BEGIN
     );
   END LOOP;
 END $$;
+
+DROP POLICY IF EXISTS users_self_select_policy ON public.users;
+CREATE POLICY users_self_select_policy ON public.users
+  FOR SELECT USING (supabase_uid = auth.uid()::text OR id = auth.uid());
 
 DROP POLICY IF EXISTS teams_select_policy ON public.teams;
 CREATE POLICY teams_select_policy ON public.teams

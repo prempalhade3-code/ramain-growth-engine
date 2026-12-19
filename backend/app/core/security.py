@@ -52,29 +52,28 @@ def create_access_token(
 
 
 def decode_token(token: str) -> Dict[str, Any]:
-    """Verify and decode either a local JWT or a Supabase JWT."""
+    """Verify and decode a locally signed HS256 JWT (strict issuer check)."""
     settings = get_settings()
-    # Try local secret first
-    try:
-        return jwt.decode(
-            token,
-            settings.secret_key,
-            algorithms=["HS256"],
-            options={"verify_aud": False},
-        )
-    except jwt.PyJWTError:
-        pass
+    return jwt.decode(
+        token,
+        settings.secret_key,
+        algorithms=["HS256"],
+        issuer="ramain-growth-engine",
+        options={"verify_aud": False, "require": ["sub", "exp", "iat"]},
+    )
 
-    # Fall back to Supabase JWT secret when configured
-    if settings.supabase_jwt_secret:
-        return jwt.decode(
-            token,
-            settings.supabase_jwt_secret,
-            algorithms=["HS256"],
-            options={"verify_aud": False},
-        )
 
-    raise jwt.InvalidTokenError("Invalid or expired authentication token")
+def decode_supabase_token(token: str) -> Dict[str, Any]:
+    """Verify and decode a Supabase Auth JWT using SUPABASE_JWT_SECRET."""
+    settings = get_settings()
+    if not settings.supabase_jwt_secret:
+        raise jwt.InvalidTokenError("Supabase JWT verification is not configured on the server")
+    return jwt.decode(
+        token,
+        settings.supabase_jwt_secret,
+        algorithms=["HS256"],
+        options={"verify_aud": False, "require": ["sub", "exp"]},
+    )
 
 
 def sign_webhook_payload(payload_bytes: bytes, secret: str) -> str:

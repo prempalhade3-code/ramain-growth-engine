@@ -43,11 +43,12 @@ export default function DiscoveryPage() {
   // Apollo search
   const [apolloKeywords, setApolloKeywords] = useState("insurance,claims,underwriting");
   const [apolloResults, setApolloResults] = useState<Array<Record<string, unknown>>>([]);
+  const [page, setPage] = useState(1);
 
   const { data: companiesPage, isLoading } = useQuery({
-    queryKey: ["companies", search, industryFilter],
+    queryKey: ["companies", search, industryFilter, page],
     queryFn: () => {
-      const params = new URLSearchParams({ page_size: "50" });
+      const params = new URLSearchParams({ page: String(page), page_size: "25" });
       if (search) params.set("search", search);
       if (industryFilter) params.set("industry", industryFilter);
       return apiFetch<PaginatedResponse<Company>>(`/companies?${params.toString()}`);
@@ -131,6 +132,43 @@ export default function DiscoveryPage() {
     mutationFn: (companyId: string) => apiFetch(`/research/companies/${companyId}/run`, { method: "POST" }),
     onSuccess: () => {
       setFeedback("Public website research job queued.");
+      qc.invalidateQueries({ queryKey: ["companies"] });
+    },
+    onError: (err: Error) => setErrorMsg(err.message),
+  });
+
+  const apolloImportMutation = useMutation({
+    mutationFn: (org: Record<string, unknown>) =>
+      apiFetch<Company>("/companies", {
+        method: "POST",
+        body: JSON.stringify({
+          name: String(org.name || org.domain || ""),
+          website: String(org.website || ""),
+          industry: String(org.industry || importIndustry),
+          country: String(org.country || importCountry),
+          location: org.location ? String(org.location) : undefined,
+          description: org.description ? String(org.description) : undefined,
+          employee_count: typeof org.employee_count === "number" ? org.employee_count : undefined,
+          apollo_org_id: org.apollo_org_id ? String(org.apollo_org_id) : undefined,
+          discovery_source: "apollo",
+        }),
+      }),
+    onSuccess: (comp) => {
+      setErrorMsg(null);
+      setFeedback(`Imported ${comp.name} (${comp.domain}) from Apollo.`);
+      setApolloResults((prev) =>
+        prev.map((r) => (r.domain === comp.domain ? { ...r, already_imported: true } : r))
+      );
+      qc.invalidateQueries({ queryKey: ["companies"] });
+      qc.invalidateQueries({ queryKey: ["discovery-history"] });
+    },
+    onError: (err: Error) => setErrorMsg(err.message),
+  });
+
+  const deleteCompanyMutation = useMutation({
+    mutationFn: (id: string) => apiFetch(`/companies/${id}`, { method: "DELETE" }),
+    onSuccess: () => {
+      setFeedback("Company removed from workspace.");
       qc.invalidateQueries({ queryKey: ["companies"] });
     },
     onError: (err: Error) => setErrorMsg(err.message),
@@ -322,14 +360,11 @@ export default function DiscoveryPage() {
                           </span>
                           <Button
                             size="sm"
-                            variant="outline"
-                            onClick={() => {
-                              setManualName(String(org.name || ""));
-                              setManualWebsite(String(org.website || ""));
-                              setActiveTab("manual");
-                            }}
+                            variant={org.already_imported ? "secondary" : "outline"}
+                            disabled={Boolean(org.already_imported) || apolloImportMutation.isPending}
+                            onClick={() => apolloImportMutation.mutate(org)}
                           >
-                            Import
+                            {org.already_imported ? "Imported" : "Import"}
                           </Button>
                         </div>
                       ))}
@@ -467,12 +502,38 @@ export default function DiscoveryPage() {
                                 Inspect
                               </Button>
                             </Link>
+                            <Button
+                              size="sm"
+                              variant="ghost"
+                              onClick={() => deleteCompanyMutation.mutate(comp.id)}
+                              disabled={deleteCompanyMutation.isPending}
+                            >
+                              Delete
+                            </Button>
                           </div>
                         </td>
                       </tr>
                     ))}
                   </tbody>
                 </table>
+                <div className="mt-4 flex items-center justify-between text-xs text-muted-foreground">
+                  <span>
+                    Page {page} of {Math.max(1, Math.ceil((companiesPage.total || 0) / 25))}
+                  </span>
+                  <div className="flex gap-2">
+                    <Button size="sm" variant="outline" disabled={page <= 1} onClick={() => setPage((p) => p - 1)}>
+                      Previous
+                    </Button>
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      disabled={page * 25 >= (companiesPage.total || 0)}
+                      onClick={() => setPage((p) => p + 1)}
+                    >
+                      Next
+                    </Button>
+                  </div>
+                </div>
               </div>
             )}
           </CardContent>

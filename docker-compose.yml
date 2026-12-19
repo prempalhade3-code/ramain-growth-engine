@@ -27,7 +27,7 @@ services:
       DATABASE_URL: postgresql+asyncpg://ramain:ramain_dev_password@postgres:5432/ramain_growth
       DATABASE_SYNC_URL: postgresql+psycopg2://ramain:ramain_dev_password@postgres:5432/ramain_growth
       N8N_WEBHOOK_BASE_URL: http://n8n:5678/webhook
-      ALLOWED_ORIGINS: http://localhost:3000
+      ALLOWED_ORIGINS: http://localhost:3000,http://127.0.0.1:3000
     ports:
       - "8000:8000"
     depends_on:

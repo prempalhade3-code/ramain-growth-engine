@@ -11,6 +11,7 @@ import pandas as pd
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.url_safety import validate_public_http_url
 from app.models.company import Company, CompanySource
 from app.models.crm import Lead
 
@@ -34,6 +35,7 @@ def normalize_website_and_domain(raw_url: str) -> Tuple[str, str]:
     if "linkedin.com" in host:
         raise ValueError("LinkedIn URLs are not permitted as company websites")
     canonical_url = f"https://{host}"
+    validate_public_http_url(canonical_url, allow_localhost=False)
     return canonical_url, host
 
 
@@ -69,12 +71,30 @@ async def upsert_company(
         select(Company).where(
             Company.team_id == team_id,
             Company.domain == domain,
-            Company.is_deleted.is_(False),
         )
     )
     existing = existing_res.scalar_one_or_none()
     if existing is not None:
-        return existing, False
+        if not existing.is_deleted:
+            return existing, False
+        # Restore soft-deleted company record instead of failing with UniqueConstraint IntegrityError
+        existing.is_deleted = False
+        existing.name = name.strip() or existing.name
+        existing.website = canonical_url
+        existing.industry = industry.strip() or existing.industry
+        existing.country = country.strip() or existing.country
+        existing.discovery_source = discovery_source
+        existing.discovered_at = datetime.now(timezone.utc)
+        if apollo_org_id:
+            existing.apollo_org_id = apollo_org_id
+        lead_res = await db.execute(select(Lead).where(Lead.team_id == team_id, Lead.company_id == existing.id))
+        lead = lead_res.scalar_one_or_none()
+        if lead is not None:
+            lead.is_deleted = False
+        else:
+            db.add(Lead(team_id=team_id, company_id=existing.id, pipeline_stage="discovered", current_score=0, priority="low"))
+        await db.flush()
+        return existing, True
 
     now = datetime.now(timezone.utc)
     company = Company(

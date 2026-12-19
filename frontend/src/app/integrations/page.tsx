@@ -1,15 +1,15 @@
 "use client";
 
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { CheckCircle2, Download, Plug, RefreshCw, XCircle } from "lucide-react";
+import { CheckCircle2, Download, Plug, RefreshCw, Send, XCircle } from "lucide-react";
 import { apiFetch, downloadCsv } from "@/lib/api";
-import type { IntegrationItem } from "@/lib/types";
+import type { Company, IntegrationItem, PaginatedResponse } from "@/lib/types";
 import { AppShell } from "@/components/layout/app-shell";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
-import { Input } from "@/components/ui/input";
+import { Input, Select } from "@/components/ui/input";
 
 interface SyncLog {
   id: string;
@@ -25,13 +25,20 @@ interface SyncLog {
 export default function IntegrationsPage() {
   const qc = useQueryClient();
   const [testBanner, setTestBanner] = useState<string | null>(null);
+  const [errorBanner, setErrorBanner] = useState<string | null>(null);
   const [clayWebhookUrl, setClayWebhookUrl] = useState("");
   const [n8nWebhookUrl, setN8nWebhookUrl] = useState("");
   const [apolloLimit, setApolloLimit] = useState("50");
+  const [selectedCompanyId, setSelectedCompanyId] = useState("");
 
   const { data: integrations } = useQuery({
     queryKey: ["integrations"],
     queryFn: () => apiFetch<IntegrationItem[]>("/integrations"),
+  });
+
+  const { data: companies } = useQuery({
+    queryKey: ["companies-integrations"],
+    queryFn: () => apiFetch<PaginatedResponse<Company>>("/companies?page_size=100"),
   });
 
   const { data: logs } = useQuery({
@@ -39,14 +46,26 @@ export default function IntegrationsPage() {
     queryFn: () => apiFetch<SyncLog[]>("/integrations/logs"),
   });
 
+  useEffect(() => {
+    if (!integrations) return;
+    const clay = integrations.find((i) => i.provider === "clay");
+    if (clay?.config?.webhook_url) setClayWebhookUrl(String(clay.config.webhook_url));
+    const n8n = integrations.find((i) => i.provider === "n8n");
+    if (n8n?.config?.webhook_base_url) setN8nWebhookUrl(String(n8n.config.webhook_base_url));
+    const apollo = integrations.find((i) => i.provider === "apollo");
+    if (apollo?.daily_credit_limit != null) setApolloLimit(String(apollo.daily_credit_limit));
+  }, [integrations]);
+
   const testMutation = useMutation({
     mutationFn: (provider: string) =>
       apiFetch<{ ok: boolean; message: string }>(`/integrations/${provider}/test`, { method: "POST" }),
     onSuccess: (res) => {
-      setTestBanner(res.message);
+      setErrorBanner(res.ok ? null : res.message);
+      setTestBanner(res.ok ? res.message : null);
       qc.invalidateQueries({ queryKey: ["integrations"] });
       qc.invalidateQueries({ queryKey: ["integration-logs"] });
     },
+    onError: (e: Error) => setErrorBanner(e.message),
   });
 
   const updateMutation = useMutation({
@@ -58,15 +77,48 @@ export default function IntegrationsPage() {
       body: { is_enabled?: boolean; daily_credit_limit?: number; config?: Record<string, unknown> };
     }) => apiFetch(`/integrations/${provider}`, { method: "PATCH", body: JSON.stringify(body) }),
     onSuccess: () => {
-      setTestBanner("Integration settings updated.");
+      setErrorBanner(null);
+      setTestBanner("Integration settings saved.");
       qc.invalidateQueries({ queryKey: ["integrations"] });
     },
+    onError: (e: Error) => setErrorBanner(e.message),
+  });
+
+  const hubspotSync = useMutation({
+    mutationFn: () =>
+      apiFetch<{ message: string; hubspot_company_id?: string; contacts_synced: number; deals_synced: number }>(
+        "/integrations/hubspot/sync",
+        {
+          method: "POST",
+          body: JSON.stringify({ company_id: selectedCompanyId, sync_contacts: true, sync_deal: true }),
+        }
+      ),
+    onSuccess: (res) => {
+      setErrorBanner(null);
+      setTestBanner(`${res.message} (Company ID: ${res.hubspot_company_id}, contacts: ${res.contacts_synced}, deals: ${res.deals_synced})`);
+      qc.invalidateQueries({ queryKey: ["integration-logs"] });
+    },
+    onError: (e: Error) => setErrorBanner(e.message),
+  });
+
+  const clayPush = useMutation({
+    mutationFn: () =>
+      apiFetch<{ sent_count: number }>("/integrations/clay/push", {
+        method: "POST",
+        body: JSON.stringify({ company_ids: [selectedCompanyId] }),
+      }),
+    onSuccess: (res) => {
+      setErrorBanner(null);
+      setTestBanner(`Pushed ${res.sent_count} prospect(s) to Clay Monitor Webhook.`);
+      qc.invalidateQueries({ queryKey: ["integration-logs"] });
+    },
+    onError: (e: Error) => setErrorBanner(e.message),
   });
 
   return (
     <AppShell
       title="Integrations & Credit Governance"
-      subtitle="Configure Apollo, Clay, HubSpot, n8n, and PostHog without risking unexpected paid usage"
+      subtitle="Configure Apollo, Clay, HubSpot, n8n, and PostHog with strict credit and webhook safety"
       actions={
         <Button
           size="sm"
@@ -80,8 +132,13 @@ export default function IntegrationsPage() {
     >
       <div className="space-y-6">
         {testBanner && (
-          <div className="rounded-md border border-indigo-200 bg-indigo-50 px-4 py-2.5 text-xs text-indigo-800">
+          <div className="rounded-md border border-emerald-200 bg-emerald-50 px-4 py-2.5 text-xs text-emerald-800">
             {testBanner}
+          </div>
+        )}
+        {errorBanner && (
+          <div className="rounded-md border border-rose-200 bg-rose-50 px-4 py-2.5 text-xs text-rose-700">
+            {errorBanner}
           </div>
         )}
 
@@ -94,7 +151,11 @@ export default function IntegrationsPage() {
                     <Plug className="h-4 w-4 text-primary" />
                     {item.provider}
                   </CardTitle>
-                  <Badge tone={item.status === "connected" ? "success" : "outline"}>
+                  <Badge
+                    tone={
+                      item.status === "connected" ? "success" : item.status === "configured" ? "warning" : "outline"
+                    }
+                  >
                     {item.status === "connected" ? (
                       <span className="flex items-center gap-1">
                         <CheckCircle2 className="h-3 w-3" /> Connected
@@ -106,9 +167,7 @@ export default function IntegrationsPage() {
                     )}
                   </Badge>
                 </div>
-                <CardDescription>
-                  Capabilities: {item.capabilities.join(", ")}
-                </CardDescription>
+                <CardDescription>Capabilities: {item.capabilities.join(", ")}</CardDescription>
               </CardHeader>
               <CardContent className="space-y-3 text-xs">
                 {item.provider === "apollo" && (
@@ -120,20 +179,12 @@ export default function IntegrationsPage() {
                       </span>
                     </div>
                     <div className="flex gap-2">
-                      <Input
-                        type="number"
-                        value={apolloLimit}
-                        onChange={(e) => setApolloLimit(e.target.value)}
-                        placeholder="Daily cap"
-                      />
+                      <Input type="number" value={apolloLimit} onChange={(e) => setApolloLimit(e.target.value)} />
                       <Button
                         size="sm"
                         variant="outline"
                         onClick={() =>
-                          updateMutation.mutate({
-                            provider: "apollo",
-                            body: { daily_credit_limit: Number(apolloLimit) },
-                          })
+                          updateMutation.mutate({ provider: "apollo", body: { daily_credit_limit: Number(apolloLimit) } })
                         }
                       >
                         Set Cap
@@ -145,7 +196,7 @@ export default function IntegrationsPage() {
                 {item.provider === "clay" && (
                   <div className="space-y-2">
                     <Input
-                      placeholder="Clay Table Webhook URL (optional)"
+                      placeholder="Clay Monitor Webhook URL"
                       value={clayWebhookUrl}
                       onChange={(e) => setClayWebhookUrl(e.target.value)}
                     />
@@ -203,6 +254,40 @@ export default function IntegrationsPage() {
             </Card>
           ))}
         </div>
+
+        {/* Manual Sync / Push Actions */}
+        <Card>
+          <CardHeader>
+            <CardTitle>Manual CRM Sync & Enrichment Push</CardTitle>
+            <CardDescription>Trigger selective HubSpot sync or Clay Monitor Webhook push for a single prospect</CardDescription>
+          </CardHeader>
+          <CardContent className="flex flex-wrap items-center gap-3">
+            <Select className="w-72" value={selectedCompanyId} onChange={(e) => setSelectedCompanyId(e.target.value)}>
+              <option value="">Select company...</option>
+              {companies?.items.map((c) => (
+                <option key={c.id} value={c.id}>
+                  {c.name} ({c.domain})
+                </option>
+              ))}
+            </Select>
+            <Button
+              size="sm"
+              disabled={!selectedCompanyId || hubspotSync.isPending}
+              onClick={() => hubspotSync.mutate()}
+            >
+              <Send className="h-3.5 w-3.5" />
+              Sync to HubSpot CRM
+            </Button>
+            <Button
+              size="sm"
+              variant="outline"
+              disabled={!selectedCompanyId || clayPush.isPending}
+              onClick={() => clayPush.mutate()}
+            >
+              Push to Clay Webhook
+            </Button>
+          </CardContent>
+        </Card>
 
         <Card>
           <CardHeader>

@@ -1,4 +1,4 @@
-"""Explainable Lead Qualification & Scoring Engine with audit history."""
+"""Explainable Lead Qualification & Scoring Engine with deduplicated signals and audit history."""
 
 import uuid
 from datetime import datetime, timezone
@@ -10,6 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.models.auth import ScoringConfig
 from app.models.company import Company, Evidence, OperationalSignal
 from app.models.crm import Contact, Lead, LeadScore
+from app.models.system import AuditLog, Notification
 
 INDUSTRY_RELEVANCE_RATIOS: Dict[str, float] = {
     "insurance": 1.0,
@@ -21,6 +22,14 @@ INDUSTRY_RELEVANCE_RATIOS: Dict[str, float] = {
     "logistics": 0.65,
     "procurement": 0.7,
 }
+
+RELEVANT_BUYER_TERMS = (
+    "coo", "chief operating", "cio", "chief information", "cto", "chief technology",
+    "ceo", "chief executive", "founder", "vp of operations", "vice president of operations",
+    "head of operations", "director of operations", "insurance operations", "underwriting",
+    "claims", "vp of finance", "accounts payable", "controller", "automation",
+    "transformation", "revenue cycle", "loan operations", "commercial operations",
+)
 
 
 def compute_priority(score: int, cfg: ScoringConfig) -> str:
@@ -39,6 +48,11 @@ def _industry_ratio(industry: str) -> float:
     return 0.25
 
 
+def _is_relevant_buyer_title(title: str) -> bool:
+    low = (title or "").lower()
+    return any(term in low for term in RELEVANT_BUYER_TERMS)
+
+
 async def recalculate_lead_score(
     db: AsyncSession,
     team_id: uuid.UUID,
@@ -46,7 +60,7 @@ async def recalculate_lead_score(
     actor_user_id: Optional[uuid.UUID] = None,
     force_override_reset: bool = False,
 ) -> Lead:
-    """Compute explainable score from observed evidence, signals, industry, and contacts."""
+    """Compute explainable score from distinct observed evidence, signals, industry, and verified buyers."""
     cfg_res = await db.execute(select(ScoringConfig).where(ScoringConfig.team_id == team_id))
     cfg = cfg_res.scalar_one_or_none()
     if cfg is None:
@@ -90,45 +104,54 @@ async def recalculate_lead_score(
     )
     contacts = list(contact_res.scalars().all())
 
-    # Evaluate each dimension proportionally to configured max weights
+    # Deduplicate counted evidence IDs per dimension so re-runs cannot inflate scores
     categories = {s.signal_category for s in signals}
     missing_evidence: List[str] = []
 
+    def distinct_evidence_count(target_cats: set[str]) -> int:
+        keys = set()
+        for s in signals:
+            if s.signal_category in target_cats:
+                keys.add(str(s.evidence_id or s.id))
+        return len(keys)
+
     # 1. Repetitive manual workflows (default 30)
-    rep_signals = [
-        s
-        for s in signals
-        if s.signal_category in {"repetitive_manual_workflows", "document_heavy_processes"}
-    ]
-    if len(rep_signals) >= 2:
+    rep_distinct = distinct_evidence_count({"repetitive_manual_workflows", "document_heavy_processes"})
+    has_explicit_manual = any(s.signal_category == "repetitive_manual_workflows" for s in signals)
+    if rep_distinct >= 2 and has_explicit_manual:
         rep_pts = cfg.weight_repetitive_workflows
-        rep_reason = f"Observed {len(rep_signals)} signals of repetitive manual/document workflows."
-    elif len(rep_signals) == 1:
-        rep_pts = round(cfg.weight_repetitive_workflows * 0.7)
-        rep_reason = f"Observed 1 signal ({rep_signals[0].possible_problem})."
+        rep_reason = f"Observed {rep_distinct} distinct evidence excerpts of repetitive manual/document workflows."
+    elif rep_distinct >= 1 and has_explicit_manual:
+        rep_pts = round(cfg.weight_repetitive_workflows * 0.75)
+        rep_reason = f"Observed 1 distinct excerpt mentioning manual/repetitive work."
+    elif rep_distinct >= 1:
+        # Document-heavy terminology alone (without explicit manual work phrasing) gets conservative credit
+        rep_pts = round(cfg.weight_repetitive_workflows * 0.5)
+        rep_reason = f"Observed {rep_distinct} document-heavy workflow excerpt(s); manual effort unconfirmed."
+        missing_evidence.append("Direct confirmation that document processing involves manual data entry")
     else:
         rep_pts = 0
         rep_reason = "No direct public evidence of repetitive manual workflows yet."
         missing_evidence.append("Public evidence of repetitive data entry or document-heavy workflows")
 
     # 2. Multiple software systems or portals (default 20)
-    sys_signals = [s for s in signals if s.signal_category == "multiple_systems_portals"]
-    if len(sys_signals) >= 2:
+    sys_distinct = distinct_evidence_count({"multiple_systems_portals"})
+    if sys_distinct >= 2:
         sys_pts = cfg.weight_multiple_systems
-        sys_reason = f"Observed {len(sys_signals)} references to multiple portals or legacy software."
-    elif len(sys_signals) == 1:
+        sys_reason = f"Observed {sys_distinct} distinct references to multiple portals or legacy software."
+    elif sys_distinct == 1:
         sys_pts = round(cfg.weight_multiple_systems * 0.75)
-        sys_reason = "Observed 1 reference to portal or multi-system operations."
+        sys_reason = "Observed 1 distinct reference to portal or multi-system operations."
     else:
         sys_pts = 0
         sys_reason = "No public evidence of multiple portals or legacy systems found."
         missing_evidence.append("Confirmation of multiple portals, carrier/ERP systems, or legacy UI workflows")
 
     # 3. Relevant operational hiring (default 15)
-    hire_signals = [s for s in signals if s.signal_category == "operational_hiring"]
-    if hire_signals:
+    hire_distinct = distinct_evidence_count({"operational_hiring"})
+    if hire_distinct >= 1:
         hire_pts = cfg.weight_operational_hiring
-        hire_reason = f"Observed {len(hire_signals)} operational hiring signal(s) on public pages."
+        hire_reason = f"Observed {hire_distinct} distinct operational hiring signal(s) on public pages."
     else:
         hire_pts = 0
         hire_reason = "No repetitive operational job postings observed yet."
@@ -140,16 +163,16 @@ async def recalculate_lead_score(
     ind_reason = f"Industry '{company.industry}' scored at {round(ind_ratio * 100)}% ICP fit."
 
     # 5. Potential workflow volume (default 10)
-    vol_signals = [s for s in signals if s.signal_category == "high_volume_operations"]
-    if vol_signals:
+    vol_distinct = distinct_evidence_count({"high_volume_operations"})
+    if vol_distinct >= 1:
         vol_pts = cfg.weight_workflow_volume
-        vol_reason = "Public descriptions indicate high-volume operational throughput."
+        vol_reason = "Public evidence references high-volume operational queues."
     elif company.employee_count and company.employee_count >= 100:
         vol_pts = round(cfg.weight_workflow_volume * 0.6)
         vol_reason = f"Company size ({company.employee_count} employees) suggests meaningful operational volume."
     elif len(evidence_items) >= 3:
-        vol_pts = round(cfg.weight_workflow_volume * 0.4)
-        vol_reason = "Moderate operational footprint inferred from website breadth; volume unconfirmed."
+        vol_pts = round(cfg.weight_workflow_volume * 0.3)
+        vol_reason = "Multiple operational excerpts found; explicit volume metrics unconfirmed."
         missing_evidence.append("Explicit transaction, claim, loan, or invoice volume metrics")
     else:
         vol_pts = 0
@@ -157,10 +180,23 @@ async def recalculate_lead_score(
         missing_evidence.append("Transaction, claims, invoice, or headcount scale evidence")
 
     # 6. Relevant decision-maker identified (default 10)
-    if contacts:
-        primary = next((c for c in contacts if c.relevance == "primary"), contacts[0])
+    relevant_contacts = [c for c in contacts if _is_relevant_buyer_title(c.job_title)]
+    verified_relevant = [
+        c for c in relevant_contacts if c.verification_status in {"source_verified", "user_verified"}
+    ]
+    if verified_relevant:
+        primary = next((c for c in verified_relevant if c.relevance == "primary"), verified_relevant[0])
         dm_pts = cfg.weight_decision_maker
-        dm_reason = f"Decision-maker identified: {primary.full_name} ({primary.job_title})."
+        dm_reason = f"Verified relevant decision-maker: {primary.full_name} ({primary.job_title})."
+    elif relevant_contacts:
+        primary = relevant_contacts[0]
+        dm_pts = round(cfg.weight_decision_maker * 0.6)
+        dm_reason = f"Relevant title found but unverified: {primary.full_name} ({primary.job_title})."
+        missing_evidence.append("Verify decision-maker contact details/source before outreach")
+    elif contacts:
+        dm_pts = round(cfg.weight_decision_maker * 0.2)
+        dm_reason = f"Contact stored ({contacts[0].job_title}), but title is not a primary operations/finance buyer."
+        missing_evidence.append("Identify a relevant COO, VP Ops, Head of Underwriting/AP, or CIO/CTO")
     else:
         dm_pts = 0
         dm_reason = "No relevant decision-maker identified yet."
@@ -180,8 +216,8 @@ async def recalculate_lead_score(
     }
 
     now = datetime.now(timezone.utc)
+    prev_stage = lead.pipeline_stage
 
-    # Record automated score snapshot in immutable audit history
     db.add(
         LeadScore(
             team_id=team_id,
@@ -205,7 +241,6 @@ async def recalculate_lead_score(
     lead.score_breakdown = breakdown
     lead.missing_evidence = missing_evidence
 
-    # Advance early pipeline stage automatically if appropriate
     if lead.pipeline_stage in {"discovered", "research_pending", "research_completed"} and company.research_status == "completed":
         if total_score >= cfg.medium_priority_threshold:
             lead.pipeline_stage = "qualified"
@@ -214,8 +249,28 @@ async def recalculate_lead_score(
             lead.pipeline_stage = "research_completed"
             company.qualification_status = "needs_review"
 
-    if contacts and lead.pipeline_stage in {"qualified", "research_completed"}:
+    if contacts and lead.pipeline_stage == "qualified":
         lead.pipeline_stage = "decision_maker_identified"
+
+    if prev_stage != "qualified" and lead.pipeline_stage == "qualified":
+        db.add(
+            AuditLog(
+                team_id=team_id,
+                actor_user_id=actor_user_id,
+                action="prospect_qualified",
+                entity_type="lead",
+                entity_id=str(lead.id),
+                details={"company_id": str(company.id), "score": lead.current_score, "priority": lead.priority},
+            )
+        )
+        db.add(
+            Notification(
+                team_id=team_id,
+                title="Prospect Qualified",
+                message=f"{company.name} scored {lead.current_score} ({lead.priority} priority).",
+                category="prospect_qualified",
+            )
+        )
 
     await db.flush()
     return lead
@@ -233,7 +288,9 @@ async def override_lead_score(
     cfg_res = await db.execute(select(ScoringConfig).where(ScoringConfig.team_id == team_id))
     cfg = cfg_res.scalar_one_or_none() or ScoringConfig(team_id=team_id)
 
-    lead_res = await db.execute(select(Lead).where(Lead.id == lead_id, Lead.team_id == team_id))
+    lead_res = await db.execute(
+        select(Lead).where(Lead.id == lead_id, Lead.team_id == team_id, Lead.is_deleted.is_(False))
+    )
     lead = lead_res.scalar_one()
 
     priority = compute_priority(new_score, cfg)

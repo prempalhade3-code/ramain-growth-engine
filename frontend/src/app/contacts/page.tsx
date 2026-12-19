@@ -2,7 +2,7 @@
 
 import React, { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Plus, Search, Users } from "lucide-react";
+import { FileUp, Plus, Search, Trash2, Users } from "lucide-react";
 import { apiFetch } from "@/lib/api";
 import type { Company, Contact, PaginatedResponse } from "@/lib/types";
 import { AppShell } from "@/components/layout/app-shell";
@@ -85,6 +85,36 @@ export default function ContactsPage() {
       setStatusMsg(`${res.message} (${res.contacts_saved} saved)`);
       qc.invalidateQueries({ queryKey: ["contacts"] });
     },
+    onError: (err: Error) => setErrMsg(err.message),
+  });
+
+  const csvUpload = useMutation({
+    mutationFn: async (file: File) => {
+      const fd = new FormData();
+      fd.append("file", file);
+      return apiFetch<{ imported_count: number; error_count: number }>("/contacts/import-csv", {
+        method: "POST",
+        body: fd,
+      });
+    },
+    onSuccess: (res) => {
+      setErrMsg(null);
+      setStatusMsg(`Imported ${res.imported_count} contacts (${res.error_count} errors).`);
+      qc.invalidateQueries({ queryKey: ["contacts"] });
+    },
+    onError: (err: Error) => setErrMsg(err.message),
+  });
+
+  const updateVerification = useMutation({
+    mutationFn: ({ id, status }: { id: string; status: string }) =>
+      apiFetch(`/contacts/${id}`, { method: "PATCH", body: JSON.stringify({ verification_status: status }) }),
+    onSuccess: () => qc.invalidateQueries({ queryKey: ["contacts"] }),
+    onError: (err: Error) => setErrMsg(err.message),
+  });
+
+  const deleteContact = useMutation({
+    mutationFn: (id: string) => apiFetch(`/contacts/${id}`, { method: "DELETE" }),
+    onSuccess: () => qc.invalidateQueries({ queryKey: ["contacts"] }),
     onError: (err: Error) => setErrMsg(err.message),
   });
 
@@ -187,6 +217,19 @@ export default function ContactsPage() {
                 <Search className="h-4 w-4" />
                 Search Apollo Decision-Makers
               </Button>
+              <label className="inline-flex h-9 cursor-pointer items-center gap-2 rounded-md border border-border bg-card px-4 text-sm font-medium hover:bg-accent">
+                <FileUp className="h-4 w-4" />
+                Import Contacts CSV
+                <input
+                  type="file"
+                  accept=".csv"
+                  className="hidden"
+                  onChange={(e) => {
+                    const file = e.target.files?.[0];
+                    if (file) csvUpload.mutate(file);
+                  }}
+                />
+              </label>
             </div>
           </CardContent>
         </Card>
@@ -215,7 +258,8 @@ export default function ContactsPage() {
                       <th className="py-2 pr-4 font-medium">Email</th>
                       <th className="py-2 pr-4 font-medium">Workflow</th>
                       <th className="py-2 pr-4 font-medium">Source</th>
-                      <th className="py-2 font-medium">Verification</th>
+                      <th className="py-2 pr-4 font-medium">Verification</th>
+                      <th className="py-2 text-right font-medium">Actions</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-border/70">
@@ -229,10 +273,22 @@ export default function ContactsPage() {
                         <td className="py-2.5 pr-4">
                           <Badge tone="outline">{c.data_source}</Badge>
                         </td>
-                        <td className="py-2.5">
-                          <Badge tone={c.verification_status.includes("verified") ? "success" : "warning"}>
-                            {c.verification_status}
-                          </Badge>
+                        <td className="py-2.5 pr-4">
+                          <Select
+                            className="h-7 w-36 text-[11px]"
+                            value={c.verification_status}
+                            onChange={(e) => updateVerification.mutate({ id: c.id, status: e.target.value })}
+                          >
+                            <option value="unverified">unverified</option>
+                            <option value="source_verified">source_verified</option>
+                            <option value="user_verified">user_verified</option>
+                            <option value="bounced">bounced</option>
+                          </Select>
+                        </td>
+                        <td className="py-2.5 text-right">
+                          <Button size="sm" variant="ghost" onClick={() => deleteContact.mutate(c.id)}>
+                            <Trash2 className="h-3.5 w-3.5 text-rose-600" />
+                          </Button>
                         </td>
                       </tr>
                     ))}

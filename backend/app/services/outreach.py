@@ -9,9 +9,12 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import get_settings
+from app.core.logging import get_logger
 from app.models.company import Company, Evidence, OperationalSignal
 from app.models.crm import Contact, Lead
 from app.models.outreach import OutreachActivity, OutreachDraft
+
+logger = get_logger(__name__)
 
 
 async def generate_outreach_draft(
@@ -32,10 +35,24 @@ async def generate_outreach_draft(
 
     contact: Optional[Contact] = None
     if contact_id:
-        c_res = await db.execute(select(Contact).where(Contact.id == contact_id, Contact.team_id == team_id))
+        c_res = await db.execute(
+            select(Contact).where(
+                Contact.id == contact_id,
+                Contact.team_id == team_id,
+                Contact.company_id == company_id,
+                Contact.is_deleted.is_(False),
+            )
+        )
         contact = c_res.scalar_one_or_none()
     elif lead and lead.primary_contact_id:
-        c_res = await db.execute(select(Contact).where(Contact.id == lead.primary_contact_id))
+        c_res = await db.execute(
+            select(Contact).where(
+                Contact.id == lead.primary_contact_id,
+                Contact.team_id == team_id,
+                Contact.company_id == company_id,
+                Contact.is_deleted.is_(False),
+            )
+        )
         contact = c_res.scalar_one_or_none()
     else:
         c_res = await db.execute(
@@ -49,7 +66,13 @@ async def generate_outreach_draft(
 
     signal: Optional[OperationalSignal] = None
     if signal_id:
-        s_res = await db.execute(select(OperationalSignal).where(OperationalSignal.id == signal_id))
+        s_res = await db.execute(
+            select(OperationalSignal).where(
+                OperationalSignal.id == signal_id,
+                OperationalSignal.team_id == team_id,
+                OperationalSignal.company_id == company_id,
+            )
+        )
         signal = s_res.scalar_one_or_none()
     else:
         s_res = await db.execute(
@@ -70,15 +93,15 @@ async def generate_outreach_draft(
     first_name = contact.full_name.split()[0] if contact else "there"
     role_label = contact.job_title if contact else "Operations Team"
 
-    primary_excerpt = (
-        evidences[0].excerpt[:180]
+    evidence_line = (
+        f"I was reviewing {company.name}'s public materials ({evidences[0].source_url}) and noticed: \"{evidences[0].excerpt[:180]}\""
         if evidences
-        else f"your team's operational workflows in {company.industry}"
+        else f"I'm reaching out to operations leaders in {company.industry} to learn where teams still spend time on repetitive computer-based workflows."
     )
     problem_focus = (
         signal.possible_problem
         if signal
-        else f"repetitive computer-based operations across {company.industry} systems"
+        else f"Unverified hypothesis — no direct workflow evidence collected yet for {company.name}."
     )
     use_case_focus = (
         signal.ramain_use_case
@@ -91,22 +114,22 @@ async def generate_outreach_draft(
     subject = f"{company.name}: automating repetitive {company.industry.lower()} workflows"
     email_body = (
         f"Hi {first_name},\n\n"
-        f"I was reviewing {company.name}'s public materials and noticed: \"{primary_excerpt}\"\n\n"
+        f"{evidence_line}\n\n"
         f"In {company.industry}, teams often run into bottlenecks when staff have to move data manually across portals, documents, or legacy software{angle_note}.\n\n"
-        f"At RamAIn, we build AI employees that operate your existing software directly through the UI — clicking, typing, processing documents, and transferring records — without requiring APIs or system replacement.\n\n"
+        f"At RamAIn, we build AI employees that operate existing software directly through the UI — clicking, typing, processing documents, and transferring records — without requiring APIs or system replacement.\n\n"
         f"If reducing manual operational workload is on your radar as {role_label}, would you be open to a brief 15-minute conversation to compare notes?\n\n"
         f"Best regards,\nRamAIn Growth Team"
     )
 
     linkedin_intro = (
-        f"Hi {first_name} — noticed {company.name}'s focus around {company.industry} operations. "
+        f"Hi {first_name} — reaching out regarding {company.industry} operations at {company.name}. "
         f"We help teams automate repetitive portal & document workflows directly inside existing software (no system replacement). Worth connecting?"
     )
 
     follow_up_body = (
         f"Hi {first_name},\n\n"
         f"Following up briefly on my note regarding {company.name}'s operational workflows. "
-        f"Specifically, teams in {company.industry} use RamAIn for: {use_case_focus}\n\n"
+        f"If relevant to your team, we could explore: {use_case_focus}\n\n"
         f"Happy to share a short walkthrough tailored to your current stack if helpful.\n\n"
         f"Best,\nRamAIn Growth Team"
     )
@@ -126,7 +149,7 @@ async def generate_outreach_draft(
                                 "role": "user",
                                 "content": (
                                     f"Rewrite this B2B outreach email to be concise (under 130 words), specific, non-spammy, "
-                                    f"and strictly factual with zero fabricated ROI numbers.\n\n{email_body}"
+                                    f"and strictly factual with zero fabricated ROI numbers or customer claims.\n\n{email_body}"
                                 ),
                             }
                         ],
@@ -136,8 +159,10 @@ async def generate_outreach_draft(
                 if resp.status_code == 200:
                     email_body = resp.json()["choices"][0]["message"]["content"].strip()
                     generation_method = "llm_assisted"
-        except Exception:
-            pass
+                else:
+                    logger.warning(f"OpenAI outreach refinement returned HTTP {resp.status_code}")
+        except Exception as exc:
+            logger.warning(f"OpenAI outreach refinement failed; using evidence template: {exc}")
 
     evidence_used: List[Dict[str, Any]] = [
         {
@@ -149,9 +174,14 @@ async def generate_outreach_draft(
         for ev in evidences
     ]
 
+    missing_note = (
+        " [Note: No direct public evidence recorded yet — review and personalize manually before sending.]"
+        if not evidences
+        else ""
+    )
     targeting_reason = (
         f"Targeted {company.name} ({company.industry}) for {role_label}. "
-        f"Hypothesis: {problem_focus} Proposed RamAIn fit: {use_case_focus}"
+        f"Hypothesis: {problem_focus} Proposed RamAIn fit: {use_case_focus}.{missing_note}"
     )
 
     now = datetime.now(timezone.utc)

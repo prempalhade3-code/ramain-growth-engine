@@ -1,6 +1,7 @@
-"""Third-party integrations management, sync, credit usage, and webhook routes."""
+"""Third-party integrations management, credit-guarded Apollo/Clay/HubSpot ops, and hardened webhooks."""
 
 import csv
+import hmac
 import io
 import uuid
 from datetime import datetime, timezone
@@ -12,7 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import get_settings
 from app.core.deps import AuthContext, get_current_context, require_roles
-from app.core.security import verify_webhook_signature
+from app.core.url_safety import sanitize_csv_cell, validate_public_http_url
 from app.db.session import get_db
 from app.integrations.apollo.adapter import ApolloAdapter
 from app.integrations.clay.adapter import ClayAdapter
@@ -20,7 +21,7 @@ from app.integrations.hubspot.adapter import HubSpotAdapter
 from app.integrations.n8n.adapter import N8NAdapter
 from app.integrations.posthog.adapter import PostHogAdapter
 from app.models.company import Company
-from app.models.crm import Contact, Lead
+from app.models.crm import Contact, Deal, Lead
 from app.models.system import Integration, IntegrationSyncLog, Notification
 from app.schemas.integrations import (
     ApolloPeopleSearchRequest,
@@ -32,8 +33,23 @@ from app.schemas.integrations import (
     IntegrationUpdateRequest,
 )
 from app.services.contacts import create_contact_for_company
+from app.services.scoring import recalculate_lead_score
 
 router = APIRouter(tags=["Integrations & Webhooks"])
+
+ALLOWED_CONFIG_KEYS: Dict[str, set[str]] = {
+    "apollo": {"configured_via_env"},
+    "clay": {"configured_via_env", "webhook_url"},
+    "hubspot": {"configured_via_env", "auto_sync"},
+    "n8n": {"configured_via_env", "webhook_base_url"},
+    "posthog": {"configured_via_env"},
+}
+
+
+def _reset_daily_credits_if_needed(row: Integration) -> None:
+    today = datetime.now(timezone.utc).date()
+    if row.last_sync_at is not None and row.last_sync_at.date() < today:
+        row.credits_used_today = 0
 
 
 def _adapter_for(provider: str, row: Integration):
@@ -57,7 +73,11 @@ async def list_integrations(
     db: AsyncSession = Depends(get_db),
 ):
     res = await db.execute(select(Integration).where(Integration.team_id == ctx.team.id))
-    return list(res.scalars().all())
+    rows = list(res.scalars().all())
+    for r in rows:
+        if r.provider == "apollo":
+            _reset_daily_credits_if_needed(r)
+    return rows
 
 
 @router.patch("/integrations/{provider}", response_model=IntegrationResponse)
@@ -79,8 +99,23 @@ async def update_integration(
     if payload.daily_credit_limit is not None:
         row.daily_credit_limit = payload.daily_credit_limit
     if payload.config is not None:
+        allowed_keys = ALLOWED_CONFIG_KEYS.get(provider, set())
         merged = dict(row.config or {})
-        merged.update(payload.config)
+        for k, v in payload.config.items():
+            if k not in allowed_keys:
+                raise HTTPException(status_code=400, detail=f"Unsupported config key '{k}' for {provider}")
+            if k == "webhook_url" and v:
+                try:
+                    validate_public_http_url(str(v), allow_localhost=False)
+                except ValueError as exc:
+                    raise HTTPException(status_code=400, detail=str(exc)) from exc
+            if k == "webhook_base_url" and v:
+                try:
+                    # Allow localhost only for local self-hosted n8n Community Edition
+                    validate_public_http_url(str(v), allow_localhost=True)
+                except ValueError as exc:
+                    raise HTTPException(status_code=400, detail=str(exc)) from exc
+            merged[k] = v
         row.config = merged
 
     await db.commit()
@@ -104,10 +139,16 @@ async def test_integration(
     adapter = _adapter_for(provider, row)
     result = await adapter.test_connection()
     now = datetime.now(timezone.utc)
-    row.status = "connected" if result.ok else "disconnected"
-    row.last_error = None if result.ok else result.message
     if result.ok:
+        row.status = "connected"
+        row.last_error = None
         row.last_sync_at = now
+    elif provider == "clay" and result.details.get("webhook_configured"):
+        row.status = "configured"
+        row.last_error = result.message
+    else:
+        row.status = "disconnected"
+        row.last_error = result.message
 
     db.add(
         IntegrationSyncLog(
@@ -150,7 +191,7 @@ async def apollo_people_search(
 ):
     comp = (
         await db.execute(
-            select(Company).where(Company.id == payload.company_id, Company.team_id == ctx.team.id)
+            select(Company).where(Company.id == payload.company_id, Company.team_id == ctx.team.id, Company.is_deleted.is_(False))
         )
     ).scalar_one_or_none()
     if comp is None:
@@ -161,9 +202,7 @@ async def apollo_people_search(
             select(Integration).where(Integration.team_id == ctx.team.id, Integration.provider == "apollo")
         )
     ).scalar_one()
-
-    if apollo_row.daily_credit_limit is not None and apollo_row.credits_used_today >= apollo_row.daily_credit_limit:
-        raise HTTPException(status_code=429, detail="Daily Apollo credit limit reached")
+    _reset_daily_credits_if_needed(apollo_row)
 
     adapter = ApolloAdapter()
     result = await adapter.search_contacts(
@@ -175,7 +214,7 @@ async def apollo_people_search(
         IntegrationSyncLog(
             team_id=ctx.team.id,
             provider="apollo",
-            operation="search_contacts",
+            operation="search_contacts_api_search",
             status="success" if result.ok else "error",
             records_processed=len(result.data or []) if isinstance(result.data, list) else 0,
             credits_consumed=result.credits_consumed,
@@ -211,6 +250,66 @@ async def apollo_people_search(
     return {"message": result.message, "contacts_saved": saved_count}
 
 
+@router.post("/integrations/apollo/enrich/{company_id}")
+async def apollo_enrich_company(
+    company_id: uuid.UUID,
+    ctx: AuthContext = Depends(require_roles(["admin", "growth_lead", "sdr"])),
+    db: AsyncSession = Depends(get_db),
+):
+    comp = (
+        await db.execute(
+            select(Company).where(Company.id == company_id, Company.team_id == ctx.team.id, Company.is_deleted.is_(False))
+        )
+    ).scalar_one_or_none()
+    if comp is None:
+        raise HTTPException(status_code=404, detail="Company not found")
+
+    apollo_row = (
+        await db.execute(
+            select(Integration).where(Integration.team_id == ctx.team.id, Integration.provider == "apollo")
+        )
+    ).scalar_one()
+    _reset_daily_credits_if_needed(apollo_row)
+    if apollo_row.daily_credit_limit is not None and apollo_row.credits_used_today >= apollo_row.daily_credit_limit:
+        raise HTTPException(status_code=429, detail="Daily Apollo credit limit reached")
+
+    adapter = ApolloAdapter()
+    result = await adapter.enrich_company(comp.domain)
+    apollo_row.credits_used_today += result.credits_consumed
+    db.add(
+        IntegrationSyncLog(
+            team_id=ctx.team.id,
+            provider="apollo",
+            operation="enrich_company",
+            status="success" if result.ok else "error",
+            records_processed=1 if result.ok else 0,
+            credits_consumed=result.credits_consumed,
+            error_message=None if result.ok else result.message,
+        )
+    )
+    if not result.ok:
+        apollo_row.last_error = result.message
+        await db.commit()
+        raise HTTPException(status_code=400, detail=result.message)
+
+    org = result.data or {}
+    if isinstance(org, dict):
+        if org.get("id"):
+            comp.apollo_org_id = str(org["id"])
+        if org.get("short_description") and not comp.description:
+            comp.description = str(org["short_description"])
+        if org.get("estimated_num_employees"):
+            comp.employee_count = int(org["estimated_num_employees"])
+        if org.get("city") or org.get("state"):
+            comp.location = ", ".join(filter(None, [org.get("city"), org.get("state")]))
+
+    apollo_row.last_sync_at = datetime.now(timezone.utc)
+    apollo_row.last_error = None
+    await recalculate_lead_score(db=db, team_id=ctx.team.id, company_id=comp.id, actor_user_id=ctx.user.id)
+    await db.commit()
+    return {"message": result.message, "company_id": str(comp.id), "employee_count": comp.employee_count}
+
+
 @router.post("/integrations/clay/push")
 async def push_to_clay_webhook(
     payload: ClayWebhookTriggerRequest,
@@ -224,7 +323,11 @@ async def push_to_clay_webhook(
 
     companies = (
         await db.execute(
-            select(Company).where(Company.team_id == ctx.team.id, Company.id.in_(payload.company_ids))
+            select(Company).where(
+                Company.team_id == ctx.team.id,
+                Company.id.in_(payload.company_ids),
+                Company.is_deleted.is_(False),
+            )
         )
     ).scalars().all()
 
@@ -239,7 +342,8 @@ async def push_to_clay_webhook(
                 "domain": comp.domain,
                 "website": comp.website,
                 "industry": comp.industry,
-            }
+            },
+            idempotency_key=f"ramain-{comp.id}",
         )
         if res.ok:
             sent += 1
@@ -276,6 +380,7 @@ async def export_for_clay_csv(
             .where(
                 Company.team_id == ctx.team.id,
                 Company.is_deleted.is_(False),
+                Lead.is_deleted.is_(False),
                 Lead.current_score >= min_score,
             )
             .order_by(Lead.current_score.desc())
@@ -286,7 +391,21 @@ async def export_for_clay_csv(
     writer = csv.writer(buf)
     writer.writerow(["company_id", "name", "domain", "website", "industry", "country", "score", "priority"])
     for comp, lead in rows:
-        writer.writerow([str(comp.id), comp.name, comp.domain, comp.website, comp.industry, comp.country, lead.current_score, lead.priority])
+        writer.writerow(
+            [
+                sanitize_csv_cell(v)
+                for v in [
+                    str(comp.id),
+                    comp.name,
+                    comp.domain,
+                    comp.website,
+                    comp.industry,
+                    comp.country,
+                    lead.current_score,
+                    lead.priority,
+                ]
+            ]
+        )
 
     return Response(
         content=buf.getvalue(),
@@ -303,11 +422,15 @@ async def sync_to_hubspot(
 ):
     comp = (
         await db.execute(
-            select(Company).where(Company.id == payload.company_id, Company.team_id == ctx.team.id)
+            select(Company).where(Company.id == payload.company_id, Company.team_id == ctx.team.id, Company.is_deleted.is_(False))
         )
     ).scalar_one_or_none()
     if comp is None:
         raise HTTPException(status_code=404, detail="Company not found")
+
+    lead = (
+        await db.execute(select(Lead).where(Lead.company_id == comp.id, Lead.team_id == ctx.team.id))
+    ).scalar_one_or_none()
 
     hs_row = (
         await db.execute(select(Integration).where(Integration.team_id == ctx.team.id, Integration.provider == "hubspot"))
@@ -364,12 +487,33 @@ async def sync_to_hubspot(
                     "job_title": c.job_title,
                     "email": c.email,
                     "hubspot_contact_id": c.hubspot_contact_id,
+                    "pipeline_stage": lead.pipeline_stage if lead else None,
                 },
                 external_company_id=hs_company_id,
             )
             if c_res.ok and isinstance(c_res.data, dict):
                 c.hubspot_contact_id = c_res.data.get("hubspot_contact_id")
                 contacts_synced += 1
+
+    deals_synced = 0
+    if payload.sync_deal:
+        deals = (
+            await db.execute(
+                select(Deal).where(Deal.company_id == comp.id, Deal.team_id == ctx.team.id)
+            )
+        ).scalars().all()
+        for d in deals:
+            d_res = await adapter.sync_deal(
+                {
+                    "title": d.title,
+                    "value_usd": d.value_usd,
+                    "hubspot_deal_id": d.hubspot_deal_id,
+                },
+                external_company_id=hs_company_id,
+            )
+            if d_res.ok and isinstance(d_res.data, dict):
+                d.hubspot_deal_id = d_res.data.get("hubspot_deal_id")
+                deals_synced += 1
 
     hs_row.status = "connected"
     hs_row.last_sync_at = datetime.now(timezone.utc)
@@ -378,9 +522,9 @@ async def sync_to_hubspot(
         IntegrationSyncLog(
             team_id=ctx.team.id,
             provider="hubspot",
-            operation="sync_company_and_contacts",
+            operation="sync_company_contacts_deals",
             status="success",
-            records_processed=1 + contacts_synced,
+            records_processed=1 + contacts_synced + deals_synced,
         )
     )
     await db.commit()
@@ -388,6 +532,7 @@ async def sync_to_hubspot(
         "message": "Synced with HubSpot CRM",
         "hubspot_company_id": comp.hubspot_company_id,
         "contacts_synced": contacts_synced,
+        "deals_synced": deals_synced,
     }
 
 
@@ -395,14 +540,20 @@ async def sync_to_hubspot(
 async def receive_clay_webhook(
     team_id: uuid.UUID,
     request: Request,
-    x_ramain_signature: str = Header(default=""),
     db: AsyncSession = Depends(get_db),
 ):
-    """Receive enrichment payloads from Clay tables with optional HMAC verification."""
+    """Receive enrichment payloads from Clay tables (fail-closed auth via secret/HMAC)."""
     settings = get_settings()
+    if not settings.clay_webhook_secret:
+        raise HTTPException(
+            status_code=503,
+            detail="Clay inbound webhook is disabled until CLAY_WEBHOOK_SECRET is configured.",
+        )
+
     raw = await request.body()
-    if settings.clay_webhook_secret and not verify_webhook_signature(raw, x_ramain_signature, settings.clay_webhook_secret):
-        raise HTTPException(status_code=401, detail="Invalid webhook signature")
+    adapter = ClayAdapter()
+    if not adapter.verify_inbound_request(raw, dict(request.headers)):
+        raise HTTPException(status_code=401, detail="Invalid Clay webhook signature or auth header")
 
     payload: Dict[str, Any] = await request.json()
     domain = str(payload.get("domain") or payload.get("company_domain") or "").strip().lower().removeprefix("www.")
@@ -410,7 +561,9 @@ async def receive_clay_webhook(
         raise HTTPException(status_code=400, detail="Payload missing domain")
 
     comp = (
-        await db.execute(select(Company).where(Company.team_id == team_id, Company.domain == domain))
+        await db.execute(
+            select(Company).where(Company.team_id == team_id, Company.domain == domain, Company.is_deleted.is_(False))
+        )
     ).scalar_one_or_none()
     if comp is None:
         raise HTTPException(status_code=404, detail="Company domain not found")
@@ -426,6 +579,7 @@ async def receive_clay_webhook(
         comp.location = str(payload["location"])
     comp.clay_enriched_at = datetime.now(timezone.utc)
 
+    await recalculate_lead_score(db=db, team_id=team_id, company_id=comp.id)
     db.add(
         IntegrationSyncLog(
             team_id=team_id,
@@ -446,11 +600,15 @@ async def receive_n8n_callback(
     x_ramain_webhook_secret: str = Header(default=""),
     db: AsyncSession = Depends(get_db),
 ):
-    """Authenticated inbound callback endpoint for n8n scheduled workflows."""
+    """Authenticated inbound callback endpoint for n8n scheduled workflows (fail-closed)."""
     settings = get_settings()
-    if settings.n8n_webhook_secret and settings.n8n_webhook_secret != "change-me-n8n-shared-secret":
-        if x_ramain_webhook_secret != settings.n8n_webhook_secret:
-            raise HTTPException(status_code=401, detail="Invalid n8n webhook secret")
+    if not settings.n8n_webhook_secret or settings.n8n_webhook_secret == "change-me-n8n-shared-secret":
+        raise HTTPException(
+            status_code=503,
+            detail="n8n callback endpoint disabled until a strong N8N_WEBHOOK_SECRET is configured.",
+        )
+    if not x_ramain_webhook_secret or not hmac.compare_digest(x_ramain_webhook_secret, settings.n8n_webhook_secret):
+        raise HTTPException(status_code=401, detail="Invalid n8n webhook secret")
 
     body = await request.json()
     action = body.get("action")

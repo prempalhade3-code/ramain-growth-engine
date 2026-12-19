@@ -1,10 +1,12 @@
 "use client";
 
-import React, { useEffect } from "react";
+import React, { useEffect, useState } from "react";
 import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
+import { useQuery } from "@tanstack/react-query";
 import {
   BarChart3,
+  Bell,
   Building2,
   Compass,
   FileSearch,
@@ -17,6 +19,7 @@ import {
   Target,
   Users,
 } from "lucide-react";
+import { apiFetch } from "@/lib/api";
 import { useAuth } from "@/lib/auth-context";
 import { cn } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
@@ -48,6 +51,16 @@ export function AppShell({
   const pathname = usePathname();
   const router = useRouter();
   const { user, loading, logout } = useAuth();
+  const [notifOpen, setNotifOpen] = useState(false);
+
+  const { data: notifications } = useQuery({
+    queryKey: ["notifications"],
+    enabled: Boolean(user),
+    queryFn: () =>
+      apiFetch<Array<{ id: string; title: string; message: string; created_at: string; is_read: boolean }>>(
+        "/auth/notifications"
+      ),
+  });
 
   useEffect(() => {
     if (!loading && !user) {
@@ -134,7 +147,44 @@ export function AppShell({
               {subtitle && <p className="text-xs text-muted-foreground">{subtitle}</p>}
             </div>
           </div>
-          {actions && <div className="flex flex-wrap items-center gap-2">{actions}</div>}
+          <div className="relative flex flex-wrap items-center gap-2">
+            {actions}
+            <Button
+              variant="outline"
+              size="sm"
+              aria-label="Notifications"
+              onClick={() => setNotifOpen((v) => !v)}
+            >
+              <Bell className="h-3.5 w-3.5" />
+              {notifications && notifications.length > 0 && (
+                <span className="rounded bg-primary/15 px-1 text-[10px] font-semibold text-primary">
+                  {notifications.length}
+                </span>
+              )}
+            </Button>
+            {notifOpen && (
+              <div className="absolute right-0 top-10 z-30 w-80 rounded-lg border border-border bg-card p-3 shadow-lg">
+                <div className="mb-2 flex items-center justify-between text-xs font-semibold">
+                  <span>Recent Notifications</span>
+                  <button type="button" className="text-[11px] text-muted-foreground" onClick={() => setNotifOpen(false)}>
+                    Close
+                  </button>
+                </div>
+                {!notifications || notifications.length === 0 ? (
+                  <p className="text-xs text-muted-foreground">No notifications yet.</p>
+                ) : (
+                  <div className="max-h-64 space-y-2 overflow-y-auto">
+                    {notifications.slice(0, 10).map((n) => (
+                      <div key={n.id} className="rounded border border-border p-2 text-[11px]">
+                        <div className="font-semibold text-foreground">{n.title}</div>
+                        <div className="text-muted-foreground">{n.message}</div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
         </header>
 
         {/* Mobile quick nav */}

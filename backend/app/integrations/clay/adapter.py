@@ -1,16 +1,18 @@
-"""Clay integration adapter: official Webhook push/ingest and CSV enrichment workflow.
+"""Clay integration adapter: official Monitor Webhook push, signed callbacks, and CSV workflow.
 
-Note: Clay does not expose a generic public REST search/enrich API for self-serve plans,
-so this adapter uses supported Table Webhook URLs and selective CSV workflows without
-inventing undocumented endpoints.
+Aligned with official Clay docs:
+- Outbound push to a Clay Monitor Webhook uses `x-clay-webhook-auth` and `x-clay-webhook-idempotency-key`.
+- Inbound callbacks from Clay routines use HMAC-SHA256 in `X-Clay-Signature` (we also accept `X-RamAIn-Signature`).
+- Clay does not provide a generic self-serve REST search API; CSV export/import is the free-tier alternative.
 """
 
+import hmac
+import json
 from typing import Any, Dict, Optional
 
 from app.core.config import get_settings
-from app.core.security import sign_webhook_payload, verify_webhook_signature
+from app.core.security import verify_webhook_signature
 from app.integrations.base import AdapterResult, BaseIntegrationAdapter
-import json
 
 
 class ClayAdapter(BaseIntegrationAdapter):
@@ -28,36 +30,47 @@ class ClayAdapter(BaseIntegrationAdapter):
         if not self.webhook_url:
             return AdapterResult(
                 ok=False,
-                message="Clay Table Webhook URL not configured. Use CSV Export/Import workflow or add CLAY_WEBHOOK_URL.",
-                details={"manual_csv_supported": True},
+                message="Clay Monitor Webhook URL not configured. Use CSV Export/Import workflow or add CLAY_WEBHOOK_URL.",
+                details={"manual_csv_supported": True, "webhook_verified": False},
             )
         return AdapterResult(
-            ok=True,
-            message="Clay Table Webhook URL is configured for selective prospect enrichment.",
-            details={"webhook_configured": True, "manual_csv_supported": True},
+            ok=False,
+            message="Clay Monitor Webhook URL is configured, but Clay webhooks cannot be pinged without creating a row. Push 1 test prospect or use CSV export/import.",
+            details={"webhook_configured": True, "webhook_verified": False, "manual_csv_supported": True},
         )
 
     async def enrich_company(self, domain: str) -> AdapterResult:
         return AdapterResult(
             ok=False,
             unsupported=True,
-            message="Clay enrichment runs asynchronously via Table Webhooks or CSV export/import rather than synchronous REST.",
+            message="Clay enrichment runs asynchronously via Monitor Webhooks or CSV export/import rather than synchronous REST.",
         )
 
-    async def send_to_clay_webhook(self, payload: Dict[str, Any]) -> AdapterResult:
+    async def send_to_clay_webhook(
+        self,
+        payload: Dict[str, Any],
+        idempotency_key: Optional[str] = None,
+    ) -> AdapterResult:
         if not self.webhook_url:
             return AdapterResult(
                 ok=False,
                 message="Clay webhook URL is not configured. Export qualified leads as CSV and upload to Clay instead.",
             )
-        raw = json.dumps(payload, default=str).encode("utf-8")
-        headers = {"Content-Type": "application/json"}
+        headers: Dict[str, str] = {"Content-Type": "application/json"}
         if self.webhook_secret:
-            headers["X-RamAIn-Signature"] = sign_webhook_payload(raw, self.webhook_secret)
+            # Official Clay Monitor Webhook auth header
+            headers["x-clay-webhook-auth"] = self.webhook_secret
+        if idempotency_key:
+            headers["x-clay-webhook-idempotency-key"] = str(idempotency_key)[:250]
+
         try:
             resp = await self._request_with_retry("POST", self.webhook_url, headers=headers, json_body=payload)
             if 200 <= resp.status_code < 300:
-                return AdapterResult(ok=True, message="Sent prospect payload to Clay webhook.", data={"status_code": resp.status_code})
+                return AdapterResult(
+                    ok=True,
+                    message="Sent prospect payload to Clay Monitor Webhook.",
+                    data={"status_code": resp.status_code},
+                )
             return AdapterResult(
                 ok=False,
                 error_code=str(resp.status_code),
@@ -66,13 +79,26 @@ class ClayAdapter(BaseIntegrationAdapter):
         except Exception as exc:
             return AdapterResult(ok=False, message=f"Clay webhook dispatch failed: {exc}")
 
+    def verify_inbound_request(self, raw_body: bytes, headers: Dict[str, str]) -> bool:
+        """Fail-closed verification supporting X-Clay-Signature, X-RamAIn-Signature, or x-clay-webhook-auth."""
+        if not self.webhook_secret:
+            return False
+        lower_headers = {k.lower(): v for k, v in headers.items()}
+        clay_sig = lower_headers.get("x-clay-signature", "")
+        if clay_sig and verify_webhook_signature(raw_body, clay_sig, self.webhook_secret):
+            return True
+        ramain_sig = lower_headers.get("x-ramain-signature", "")
+        if ramain_sig and verify_webhook_signature(raw_body, ramain_sig, self.webhook_secret):
+            return True
+        auth_token = lower_headers.get("x-clay-webhook-auth", "")
+        if auth_token and hmac.compare_digest(auth_token, self.webhook_secret):
+            return True
+        return False
+
     async def handle_webhook(self, payload: Dict[str, Any], headers: Dict[str, str]) -> AdapterResult:
-        if self.webhook_secret:
-            raw = json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8")
-            sig = headers.get("x-ramain-signature", "")
-            # Allow verification against exact raw payload if verified at route level; adapter validates structure
-            if sig and not verify_webhook_signature(raw, sig, self.webhook_secret):
-                pass
+        raw = json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8")
+        if not self.verify_inbound_request(raw, headers):
+            return AdapterResult(ok=False, error_code="401", message="Missing or invalid Clay webhook authentication.")
         if not payload.get("domain") and not payload.get("company_domain"):
-            return AdapterResult(ok=False, message="Clay webhook payload missing 'domain' field.")
+            return AdapterResult(ok=False, error_code="400", message="Clay webhook payload missing 'domain' field.")
         return AdapterResult(ok=True, message="Accepted Clay enrichment callback.", data=payload)

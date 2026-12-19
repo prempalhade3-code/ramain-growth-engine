@@ -212,7 +212,12 @@ async def get_recommended_titles(
         raise HTTPException(status_code=404, detail="Company not found")
     signals = list(
         (
-            await db.execute(select(OperationalSignal).where(OperationalSignal.company_id == company_id))
+            await db.execute(
+                select(OperationalSignal).where(
+                    OperationalSignal.company_id == company_id,
+                    OperationalSignal.team_id == ctx.team.id,
+                )
+            )
         ).scalars().all()
     )
     return recommend_target_titles(comp.industry, signals)
@@ -224,7 +229,11 @@ async def import_contacts_csv(
     ctx: AuthContext = Depends(require_roles(["admin", "growth_lead", "sdr"])),
     db: AsyncSession = Depends(get_db),
 ):
+    if not file.filename or not file.filename.lower().endswith(".csv"):
+        raise HTTPException(status_code=400, detail="Please upload a valid .csv file")
     content = await file.read()
+    if len(content) > 5 * 1024 * 1024:
+        raise HTTPException(status_code=400, detail="CSV file exceeds 5 MB limit")
     try:
         df = pd.read_csv(io.BytesIO(content))
     except Exception as exc:

@@ -1,4 +1,4 @@
-"""HubSpot CRM v3 API adapter with duplicate detection and property mapping."""
+"""HubSpot CRM v3 API adapter with duplicate prevention, object associations, and deal sync."""
 
 from typing import Any, Dict, Optional
 
@@ -6,6 +6,22 @@ from app.core.config import get_settings
 from app.integrations.base import AdapterResult, BaseIntegrationAdapter
 
 HUBSPOT_BASE_URL = "https://api.hubapi.com"
+
+# Standard HubSpot hs_lead_status values mapped from internal pipeline stage
+STAGE_TO_HUBSPOT_LEAD_STATUS: Dict[str, str] = {
+    "discovered": "NEW",
+    "research_pending": "IN_PROGRESS",
+    "research_completed": "IN_PROGRESS",
+    "qualified": "OPEN",
+    "decision_maker_identified": "OPEN",
+    "outreach_drafted": "OPEN",
+    "outreach_approved": "OPEN",
+    "contacted": "ATTEMPTED_TO_CONTACT",
+    "replied": "CONNECTED",
+    "meeting_scheduled": "CONNECTED",
+    "opportunity": "OPEN_DEAL",
+    "disqualified": "UNQUALIFIED",
+}
 
 
 class HubSpotAdapter(BaseIntegrationAdapter):
@@ -55,11 +71,7 @@ class HubSpotAdapter(BaseIntegrationAdapter):
             headers=self._headers(),
             json_body={
                 "filterGroups": [
-                    {
-                        "filters": [
-                            {"propertyName": "domain", "operator": "EQ", "value": domain}
-                        ]
-                    }
+                    {"filters": [{"propertyName": "domain", "operator": "EQ", "value": domain}]}
                 ],
                 "limit": 1,
             },
@@ -124,11 +136,7 @@ class HubSpotAdapter(BaseIntegrationAdapter):
             headers=self._headers(),
             json_body={
                 "filterGroups": [
-                    {
-                        "filters": [
-                            {"propertyName": "email", "operator": "EQ", "value": email}
-                        ]
-                    }
+                    {"filters": [{"propertyName": "email", "operator": "EQ", "value": email}]}
                 ],
                 "limit": 1,
             },
@@ -138,6 +146,30 @@ class HubSpotAdapter(BaseIntegrationAdapter):
             if results:
                 return str(results[0]["id"])
         return None
+
+    async def _associate_objects(
+        self,
+        from_type: str,
+        from_id: str,
+        to_type: str,
+        to_id: str,
+        assoc_type: str,
+    ) -> bool:
+        resp = await self._request_with_retry(
+            "POST",
+            f"{HUBSPOT_BASE_URL}/crm/v3/associations/{from_type}/{to_type}/batch/create",
+            headers=self._headers(),
+            json_body={
+                "inputs": [
+                    {
+                        "from": {"id": str(from_id)},
+                        "to": {"id": str(to_id)},
+                        "type": assoc_type,
+                    }
+                ]
+            },
+        )
+        return resp.status_code in {200, 201}
 
     async def sync_contact(
         self,
@@ -155,12 +187,15 @@ class HubSpotAdapter(BaseIntegrationAdapter):
             )
 
         name_parts = (contact_payload.get("full_name") or "").split(" ", 1)
-        props = {
+        props: Dict[str, Any] = {
             "email": email,
             "firstname": name_parts[0],
             "lastname": name_parts[1] if len(name_parts) > 1 else "",
             "jobtitle": contact_payload.get("job_title"),
         }
+        stage = contact_payload.get("pipeline_stage")
+        if stage and stage in STAGE_TO_HUBSPOT_LEAD_STATUS:
+            props["hs_lead_status"] = STAGE_TO_HUBSPOT_LEAD_STATUS[stage]
         props = {k: v for k, v in props.items() if v is not None}
 
         try:
@@ -173,18 +208,37 @@ class HubSpotAdapter(BaseIntegrationAdapter):
                     json_body={"properties": props},
                 )
             else:
+                body: Dict[str, Any] = {"properties": props}
+                if external_company_id:
+                    body["associations"] = [
+                        {
+                            "to": {"id": str(external_company_id)},
+                            "types": [
+                                {"associationCategory": "HUBSPOT_DEFINED", "associationTypeId": 1}
+                            ],
+                        }
+                    ]
                 resp = await self._request_with_retry(
                     "POST",
                     f"{HUBSPOT_BASE_URL}/crm/v3/objects/contacts",
                     headers=self._headers(),
-                    json_body={"properties": props},
+                    json_body=body,
                 )
+
             if resp.status_code in {200, 201}:
                 hs_contact_id = str(resp.json().get("id") or existing_id)
+                associated = False
+                if external_company_id:
+                    if existing_id:
+                        associated = await self._associate_objects(
+                            "contacts", hs_contact_id, "companies", external_company_id, "contact_to_company"
+                        )
+                    else:
+                        associated = True
                 return AdapterResult(
                     ok=True,
                     message="Synced contact with HubSpot CRM.",
-                    data={"hubspot_contact_id": hs_contact_id},
+                    data={"hubspot_contact_id": hs_contact_id, "associated_company": associated},
                 )
             return AdapterResult(
                 ok=False,
@@ -193,3 +247,60 @@ class HubSpotAdapter(BaseIntegrationAdapter):
             )
         except Exception as exc:
             return AdapterResult(ok=False, message=f"HubSpot contact sync error: {exc}")
+
+    async def sync_deal(
+        self,
+        deal_payload: Dict[str, Any],
+        external_company_id: Optional[str] = None,
+    ) -> AdapterResult:
+        """Create or update a HubSpot deal and associate it with its HubSpot company."""
+        if not self.access_token:
+            return AdapterResult(ok=False, message="HubSpot access token not configured.")
+
+        props: Dict[str, Any] = {
+            "dealname": deal_payload.get("title") or "RamAIn Automation Opportunity",
+            "amount": str(deal_payload["value_usd"]) if deal_payload.get("value_usd") is not None else None,
+        }
+        props = {k: v for k, v in props.items() if v is not None}
+
+        try:
+            existing_id = deal_payload.get("hubspot_deal_id")
+            if existing_id:
+                resp = await self._request_with_retry(
+                    "PATCH",
+                    f"{HUBSPOT_BASE_URL}/crm/v3/objects/deals/{existing_id}",
+                    headers=self._headers(),
+                    json_body={"properties": props},
+                )
+            else:
+                body: Dict[str, Any] = {"properties": props}
+                if external_company_id:
+                    body["associations"] = [
+                        {
+                            "to": {"id": str(external_company_id)},
+                            "types": [
+                                {"associationCategory": "HUBSPOT_DEFINED", "associationTypeId": 341}
+                            ],
+                        }
+                    ]
+                resp = await self._request_with_retry(
+                    "POST",
+                    f"{HUBSPOT_BASE_URL}/crm/v3/objects/deals",
+                    headers=self._headers(),
+                    json_body=body,
+                )
+
+            if resp.status_code in {200, 201}:
+                hs_deal_id = str(resp.json().get("id") or existing_id)
+                return AdapterResult(
+                    ok=True,
+                    message="Synced deal with HubSpot CRM.",
+                    data={"hubspot_deal_id": hs_deal_id},
+                )
+            return AdapterResult(
+                ok=False,
+                error_code=str(resp.status_code),
+                message=f"HubSpot deal sync failed (HTTP {resp.status_code}).",
+            )
+        except Exception as exc:
+            return AdapterResult(ok=False, message=f"HubSpot deal sync error: {exc}")

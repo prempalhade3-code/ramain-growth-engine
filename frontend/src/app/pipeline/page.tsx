@@ -17,6 +17,7 @@ export default function PipelinePage() {
   const [view, setView] = useState<"kanban" | "table">("kanban");
   const [search, setSearch] = useState("");
   const [priority, setPriority] = useState("");
+  const [errMsg, setErrMsg] = useState<string | null>(null);
 
   const { data: board, isLoading } = useQuery({
     queryKey: ["pipeline-board", search, priority],
@@ -29,13 +30,38 @@ export default function PipelinePage() {
   });
 
   const stageMutation = useMutation({
-    mutationFn: ({ leadId, pipelineStage }: { leadId: string; pipelineStage: string }) =>
+    mutationFn: ({
+      leadId,
+      pipelineStage,
+      disqualificationReason,
+    }: {
+      leadId: string;
+      pipelineStage: string;
+      disqualificationReason?: string;
+    }) =>
       apiFetch(`/pipeline/leads/${leadId}/stage`, {
         method: "PATCH",
-        body: JSON.stringify({ pipeline_stage: pipelineStage }),
+        body: JSON.stringify({
+          pipeline_stage: pipelineStage,
+          disqualification_reason: disqualificationReason,
+        }),
       }),
-    onSuccess: () => qc.invalidateQueries({ queryKey: ["pipeline-board"] }),
+    onSuccess: () => {
+      setErrMsg(null);
+      qc.invalidateQueries({ queryKey: ["pipeline-board"] });
+    },
+    onError: (e: Error) => setErrMsg(e.message),
   });
+
+  const handleStageChange = (leadId: string, nextStage: string) => {
+    if (nextStage === "disqualified") {
+      const reason = window.prompt("Reason for disqualifying this prospect:", "Not a fit for RamAIn ICP");
+      if (reason === null) return;
+      stageMutation.mutate({ leadId, pipelineStage: nextStage, disqualificationReason: reason || "Disqualified" });
+      return;
+    }
+    stageMutation.mutate({ leadId, pipelineStage: nextStage });
+  };
 
   const allItems = board?.stages.flatMap((s) => s.items.map((item) => ({ ...item, stageLabel: s.label }))) || [];
 
@@ -68,6 +94,9 @@ export default function PipelinePage() {
         </div>
       }
     >
+      {errMsg && (
+        <div className="mb-4 rounded-md border border-rose-200 bg-rose-50 px-4 py-2 text-xs text-rose-700">{errMsg}</div>
+      )}
       {isLoading || !board ? (
         <p className="text-xs text-muted-foreground">Loading pipeline...</p>
       ) : view === "kanban" ? (
@@ -105,9 +134,7 @@ export default function PipelinePage() {
                         <Select
                           className="h-7 text-[11px]"
                           value={item.pipeline_stage}
-                          onChange={(e) =>
-                            stageMutation.mutate({ leadId: item.lead_id, pipelineStage: e.target.value })
-                          }
+                          onChange={(e) => handleStageChange(item.lead_id, e.target.value)}
                         >
                           {board.stages.map((s) => (
                             <option key={s.key} value={s.key}>
@@ -154,9 +181,7 @@ export default function PipelinePage() {
                         <Select
                           className="h-8 w-52 text-xs"
                           value={item.pipeline_stage}
-                          onChange={(e) =>
-                            stageMutation.mutate({ leadId: item.lead_id, pipelineStage: e.target.value })
-                          }
+                          onChange={(e) => handleStageChange(item.lead_id, e.target.value)}
                         >
                           {board.stages.map((s) => (
                             <option key={s.key} value={s.key}>

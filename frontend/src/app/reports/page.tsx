@@ -34,6 +34,14 @@ export default function ReportsPage() {
           <Button
             size="sm"
             variant="outline"
+            onClick={() => downloadCsv("/reports/export/companies.csv", "ramain_companies_report.csv")}
+          >
+            <Download className="h-3.5 w-3.5" />
+            Export Companies CSV
+          </Button>
+          <Button
+            size="sm"
+            variant="outline"
             onClick={() => downloadCsv("/reports/export/leads.csv", "ramain_leads_report.csv")}
           >
             <Download className="h-3.5 w-3.5" />

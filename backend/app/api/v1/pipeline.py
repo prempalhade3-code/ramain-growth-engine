@@ -24,6 +24,7 @@ from app.schemas.crm import (
     TaskResponse,
 )
 from app.services.bootstrap import DEFAULT_PIPELINE_STAGES
+from app.services.events import emit_lifecycle_event
 
 router = APIRouter(tags=["CRM Pipeline & Tasks"])
 
@@ -128,7 +129,12 @@ async def update_lead_stage(
     res = await db.execute(
         select(Lead, Company)
         .join(Company, Company.id == Lead.company_id)
-        .where(Lead.id == lead_id, Lead.team_id == ctx.team.id)
+        .where(
+            Lead.id == lead_id,
+            Lead.team_id == ctx.team.id,
+            Lead.is_deleted.is_(False),
+            Company.is_deleted.is_(False),
+        )
     )
     row = res.first()
     if row is None:
@@ -175,6 +181,18 @@ async def update_lead_stage(
             occurred_at=datetime.now(timezone.utc),
         )
     )
+    if payload.pipeline_stage == "meeting_scheduled" and prev_stage != "meeting_scheduled":
+        await emit_lifecycle_event(
+            db=db,
+            team_id=ctx.team.id,
+            event_name="meeting_booked",
+            entity_type="lead",
+            entity_id=str(lead.id),
+            payload={"lead_id": str(lead.id), "company_id": str(company.id), "previous_stage": prev_stage},
+            actor_user_id=ctx.user.id,
+            notify_title="Meeting Scheduled",
+            notify_message=f"{company.name} moved to Meeting Scheduled.",
+        )
     await db.commit()
     return {"lead_id": str(lead.id), "pipeline_stage": lead.pipeline_stage}
 
@@ -239,6 +257,20 @@ async def create_task(
     ctx: AuthContext = Depends(require_roles(["admin", "growth_lead", "sdr"])),
     db: AsyncSession = Depends(get_db),
 ):
+    if payload.lead_id is not None:
+        lead_ok = (
+            await db.execute(select(Lead.id).where(Lead.id == payload.lead_id, Lead.team_id == ctx.team.id, Lead.is_deleted.is_(False)))
+        ).scalar_one_or_none()
+        if lead_ok is None:
+            raise HTTPException(status_code=404, detail="Lead not found in workspace")
+    if payload.company_id is not None:
+        comp_ok = (
+            await db.execute(
+                select(Company.id).where(Company.id == payload.company_id, Company.team_id == ctx.team.id, Company.is_deleted.is_(False))
+            )
+        ).scalar_one_or_none()
+        if comp_ok is None:
+            raise HTTPException(status_code=404, detail="Company not found in workspace")
     task = Task(
         team_id=ctx.team.id,
         lead_id=payload.lead_id,
@@ -293,6 +325,20 @@ async def create_note(
     ctx: AuthContext = Depends(require_roles(["admin", "growth_lead", "sdr"])),
     db: AsyncSession = Depends(get_db),
 ):
+    if payload.lead_id is not None:
+        lead_ok = (
+            await db.execute(select(Lead.id).where(Lead.id == payload.lead_id, Lead.team_id == ctx.team.id, Lead.is_deleted.is_(False)))
+        ).scalar_one_or_none()
+        if lead_ok is None:
+            raise HTTPException(status_code=404, detail="Lead not found in workspace")
+    if payload.company_id is not None:
+        comp_ok = (
+            await db.execute(
+                select(Company.id).where(Company.id == payload.company_id, Company.team_id == ctx.team.id, Company.is_deleted.is_(False))
+            )
+        ).scalar_one_or_none()
+        if comp_ok is None:
+            raise HTTPException(status_code=404, detail="Company not found in workspace")
     note = Note(
         team_id=ctx.team.id,
         lead_id=payload.lead_id,

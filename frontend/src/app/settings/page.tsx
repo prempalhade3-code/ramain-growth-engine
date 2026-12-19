@@ -40,6 +40,14 @@ interface TeamMember {
   role: string;
 }
 
+interface NotifPrefs {
+  notification_email?: string | null;
+  notify_on_qualified: boolean;
+  notify_on_reply: boolean;
+  notify_on_follow_up_due: boolean;
+  notify_on_integration_error: boolean;
+}
+
 export default function SettingsPage() {
   const { user } = useAuth();
   const qc = useQueryClient();
@@ -61,6 +69,11 @@ export default function SettingsPage() {
     queryFn: () => apiFetch<TeamMember[]>("/auth/team/members"),
   });
 
+  const { data: notifPrefsData } = useQuery({
+    queryKey: ["notif-prefs"],
+    queryFn: () => apiFetch<NotifPrefs>("/auth/notifications/prefs"),
+  });
+
   const [weights, setWeights] = useState<ScoringConfig | null>(null);
   const [countriesText, setCountriesText] = useState("");
   const [workflowsText, setWorkflowsText] = useState("");
@@ -68,6 +81,30 @@ export default function SettingsPage() {
   const [inviteEmail, setInviteEmail] = useState("");
   const [inviteName, setInviteName] = useState("");
   const [inviteRole, setInviteRole] = useState("sdr");
+  const [notifPrefs, setNotifPrefs] = useState<NotifPrefs | null>(null);
+
+  useEffect(() => {
+    if (notifPrefsData) setNotifPrefs(notifPrefsData);
+  }, [notifPrefsData]);
+
+  const saveNotifPrefs = useMutation({
+    mutationFn: () => apiFetch("/auth/notifications/prefs", { method: "PUT", body: JSON.stringify(notifPrefs) }),
+    onSuccess: () => {
+      setErrorMsg(null);
+      setNotice("Notification preferences saved.");
+    },
+    onError: (e: Error) => setErrorMsg(e.message),
+  });
+
+  const updateMemberRole = useMutation({
+    mutationFn: ({ id, role }: { id: string; role: string }) =>
+      apiFetch(`/auth/team/members/${id}/role`, { method: "PATCH", body: JSON.stringify({ role }) }),
+    onSuccess: () => {
+      setNotice("Member role updated.");
+      qc.invalidateQueries({ queryKey: ["team-members"] });
+    },
+    onError: (e: Error) => setErrorMsg(e.message),
+  });
 
   useEffect(() => {
     if (scoring) setWeights(scoring);
@@ -220,7 +257,20 @@ export default function SettingsPage() {
                     <span className="font-semibold">{m.full_name}</span>{" "}
                     <span className="text-muted-foreground">({m.email})</span>
                   </div>
-                  <Badge tone="info">{m.role}</Badge>
+                  {user?.role === "admin" ? (
+                    <Select
+                      className="h-7 w-32 text-xs"
+                      value={m.role}
+                      onChange={(e) => updateMemberRole.mutate({ id: m.id, role: e.target.value })}
+                    >
+                      <option value="admin">admin</option>
+                      <option value="growth_lead">growth_lead</option>
+                      <option value="sdr">sdr</option>
+                      <option value="viewer">viewer</option>
+                    </Select>
+                  ) : (
+                    <Badge tone="info">{m.role}</Badge>
+                  )}
                 </div>
               ))}
             </div>
@@ -253,6 +303,47 @@ export default function SettingsPage() {
             )}
           </CardContent>
         </Card>
+
+        {notifPrefs && (
+          <Card>
+            <CardHeader>
+              <CardTitle>Notification Preferences</CardTitle>
+            </CardHeader>
+            <CardContent className="space-y-3 text-xs">
+              <div className="max-w-sm">
+                <label className="mb-1 block font-medium">Alert Email</label>
+                <Input
+                  type="email"
+                  value={notifPrefs.notification_email || ""}
+                  onChange={(e) => setNotifPrefs({ ...notifPrefs, notification_email: e.target.value })}
+                />
+              </div>
+              <div className="flex flex-wrap gap-4">
+                {(
+                  [
+                    ["notify_on_qualified", "Prospect Qualified"],
+                    ["notify_on_reply", "Prospect Replied"],
+                    ["notify_on_follow_up_due", "Follow-up Due"],
+                    ["notify_on_integration_error", "Integration Errors"],
+                  ] as const
+                ).map(([key, label]) => (
+                  <label key={key} className="flex items-center gap-2">
+                    <input
+                      type="checkbox"
+                      checked={notifPrefs[key]}
+                      onChange={(e) => setNotifPrefs({ ...notifPrefs, [key]: e.target.checked })}
+                    />
+                    {label}
+                  </label>
+                ))}
+              </div>
+              <Button size="sm" onClick={() => saveNotifPrefs.mutate()}>
+                <Save className="h-3.5 w-3.5" />
+                Save Notification Preferences
+              </Button>
+            </CardContent>
+          </Card>
+        )}
       </div>
     </AppShell>
   );

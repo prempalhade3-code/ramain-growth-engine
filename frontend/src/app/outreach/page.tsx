@@ -24,7 +24,9 @@ export default function OutreachPage() {
   const [replySentiment, setReplySentiment] = useState<"positive" | "neutral" | "negative">("positive");
   const [replySummary, setReplySummary] = useState("");
   const [meetingBooked, setMeetingBooked] = useState(false);
+  const [followUpDays, setFollowUpDays] = useState("4");
   const [notice, setNotice] = useState<string | null>(null);
+  const [errMsg, setErrMsg] = useState<string | null>(null);
 
   const { data: drafts, isLoading } = useQuery({
     queryKey: ["outreach-drafts"],
@@ -34,6 +36,15 @@ export default function OutreachPage() {
   const { data: companies } = useQuery({
     queryKey: ["companies-outreach"],
     queryFn: () => apiFetch<PaginatedResponse<Company>>("/companies?page_size=100"),
+  });
+
+  const { data: activities } = useQuery({
+    queryKey: ["outreach-activities", activeDraft?.company_id],
+    enabled: Boolean(activeDraft?.company_id),
+    queryFn: () =>
+      apiFetch<Array<{ id: string; activity_type: string; summary: string; occurred_at: string }>>(
+        `/outreach/activities?company_id=${activeDraft!.company_id}`
+      ),
   });
 
   const selectDraft = (d: OutreachDraft) => {
@@ -51,10 +62,12 @@ export default function OutreachPage() {
         body: JSON.stringify({ company_id: selectedCompanyId, custom_angle: customAngle || undefined }),
       }),
     onSuccess: (draft) => {
+      setErrMsg(null);
       setNotice("Generated evidence-grounded outreach draft.");
       selectDraft(draft);
       qc.invalidateQueries({ queryKey: ["outreach-drafts"] });
     },
+    onError: (e: Error) => setErrMsg(e.message),
   });
 
   const saveDraftMutation = useMutation({
@@ -69,28 +82,38 @@ export default function OutreachPage() {
         }),
       }),
     onSuccess: (updated) => {
+      setErrMsg(null);
       setNotice("Draft edits saved.");
       selectDraft(updated);
       qc.invalidateQueries({ queryKey: ["outreach-drafts"] });
     },
+    onError: (e: Error) => setErrMsg(e.message),
   });
 
   const approveMutation = useMutation({
     mutationFn: (id: string) => apiFetch<OutreachDraft>(`/outreach/drafts/${id}/approve`, { method: "POST" }),
     onSuccess: (updated) => {
+      setErrMsg(null);
       setNotice("Draft approved for manual sending.");
       selectDraft(updated);
       qc.invalidateQueries({ queryKey: ["outreach-drafts"] });
     },
+    onError: (e: Error) => setErrMsg(e.message),
   });
 
   const markSentMutation = useMutation({
-    mutationFn: (id: string) => apiFetch<OutreachDraft>(`/outreach/drafts/${id}/mark-sent`, { method: "POST" }),
+    mutationFn: (id: string) =>
+      apiFetch<OutreachDraft>(`/outreach/drafts/${id}/mark-sent?follow_up_days=${Number(followUpDays) || 4}`, {
+        method: "POST",
+      }),
     onSuccess: (updated) => {
-      setNotice("Marked as sent manually. Follow-up reminder scheduled in 4 days.");
+      setErrMsg(null);
+      setNotice(`Marked as sent manually. Follow-up reminder scheduled in ${followUpDays} days.`);
       selectDraft(updated);
       qc.invalidateQueries({ queryKey: ["outreach-drafts"] });
+      qc.invalidateQueries({ queryKey: ["outreach-activities"] });
     },
+    onError: (e: Error) => setErrMsg(e.message),
   });
 
   const replyMutation = useMutation({
@@ -104,11 +127,14 @@ export default function OutreachPage() {
         }),
       }),
     onSuccess: (updated) => {
+      setErrMsg(null);
       setNotice("Reply recorded and CRM pipeline updated.");
       setReplySummary("");
       selectDraft(updated);
       qc.invalidateQueries({ queryKey: ["outreach-drafts"] });
+      qc.invalidateQueries({ queryKey: ["outreach-activities"] });
     },
+    onError: (e: Error) => setErrMsg(e.message),
   });
 
   const copyToClipboard = async (text: string, label: string) => {
@@ -125,6 +151,11 @@ export default function OutreachPage() {
         {notice && (
           <div className="rounded-md border border-emerald-200 bg-emerald-50 px-4 py-2 text-xs text-emerald-800">
             {notice}
+          </div>
+        )}
+        {errMsg && (
+          <div className="rounded-md border border-rose-200 bg-rose-50 px-4 py-2 text-xs text-rose-700">
+            {errMsg}
           </div>
         )}
 
@@ -241,10 +272,21 @@ export default function OutreachPage() {
                       </Button>
                     )}
                     {activeDraft.status === "approved" && (
-                      <Button size="sm" onClick={() => markSentMutation.mutate(activeDraft.id)}>
-                        <Send className="h-3.5 w-3.5" />
-                        Mark Sent Manually
-                      </Button>
+                      <>
+                        <Input
+                          type="number"
+                          className="h-8 w-20 text-xs"
+                          min={1}
+                          max={30}
+                          value={followUpDays}
+                          onChange={(e) => setFollowUpDays(e.target.value)}
+                          title="Follow-up days"
+                        />
+                        <Button size="sm" onClick={() => markSentMutation.mutate(activeDraft.id)}>
+                          <Send className="h-3.5 w-3.5" />
+                          Mark Sent Manually
+                        </Button>
+                      </>
                     )}
                   </div>
                 )}
@@ -332,6 +374,17 @@ export default function OutreachPage() {
                       </Button>
                     </div>
                   </div>
+                  {/* Activity History */}
+                  {activities && activities.length > 0 && (
+                    <div className="border-t border-border pt-4 space-y-1.5">
+                      <div className="font-semibold">Activity History</div>
+                      {activities.slice(0, 6).map((a) => (
+                        <div key={a.id} className="rounded border border-border p-2 text-[11px]">
+                          <span className="font-medium capitalize">{a.activity_type.replace(/_/g, " ")}</span>: {a.summary}
+                        </div>
+                      ))}
+                    </div>
+                  )}
                 </div>
               )}
             </CardContent>

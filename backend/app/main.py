@@ -22,6 +22,7 @@ logger = get_logger(__name__)
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
+    settings.validate_production_secrets()
     # Ensure schema exists in local SQLite dev; production uses Alembic migrations
     if settings.is_sqlite:
         async with engine.begin() as conn:
