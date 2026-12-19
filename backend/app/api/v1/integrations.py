@@ -24,6 +24,7 @@ from app.models.company import Company
 from app.models.crm import Contact, Deal, Lead
 from app.models.system import Integration, IntegrationSyncLog, Notification
 from app.schemas.integrations import (
+    ApolloCompanySearchRequest,
     ApolloPeopleRevealRequest,
     ApolloPeopleSearchRequest,
     ClayWebhookTriggerRequest,
@@ -34,6 +35,7 @@ from app.schemas.integrations import (
     IntegrationUpdateRequest,
 )
 from app.services.contacts import create_contact_for_company
+from app.services.qualification import evaluate_company_qualification
 from app.services.scoring import recalculate_lead_score
 
 router = APIRouter(tags=["Integrations & Webhooks"])
@@ -169,13 +171,14 @@ async def test_integration(
         row.status = "error"
         row.last_error = result.message
 
+    log_status = "success" if result.ok else ("configured" if row.status == "configured" else "error")
     db.add(
         IntegrationSyncLog(
             team_id=ctx.team.id,
             provider=provider,
             operation="test_connection",
-            status="success" if result.ok else "error",
-            error_message=None if result.ok else result.message,
+            status=log_status,
+            error_message=None if (result.ok or row.status == "configured") else result.message,
         )
     )
     await db.commit()
@@ -202,6 +205,108 @@ async def list_integration_logs(
     return list(res.scalars().all())
 
 
+@router.post("/integrations/apollo/company-search")
+async def apollo_company_search(
+    payload: ApolloCompanySearchRequest,
+    ctx: AuthContext = Depends(require_roles(["admin", "growth_lead", "sdr"])),
+    db: AsyncSession = Depends(get_db),
+):
+    """Search companies via Apollo (0-credit mixed_companies/search) and optionally import deduplicated records."""
+    apollo_row = (
+        await db.execute(
+            select(Integration).where(Integration.team_id == ctx.team.id, Integration.provider == "apollo")
+        )
+    ).scalar_one()
+    _reset_daily_credits_if_needed(apollo_row)
+
+    adapter = ApolloAdapter()
+    result = await adapter.search_companies(payload.model_dump())
+
+    apollo_row.credits_used_today += result.credits_consumed
+    db.add(
+        IntegrationSyncLog(
+            team_id=ctx.team.id,
+            provider="apollo",
+            operation="search_companies",
+            status="success" if result.ok else "error",
+            records_processed=len(result.data or []) if isinstance(result.data, list) else 0,
+            credits_consumed=result.credits_consumed,
+            error_message=None if result.ok else result.message,
+        )
+    )
+
+    if not result.ok:
+        apollo_row.status = "blocked" if result.details.get("blocked") else "error"
+        apollo_row.last_error = result.message
+        await db.commit()
+        raise HTTPException(status_code=400, detail=result.message)
+
+    rows = result.data if isinstance(result.data, list) else []
+    created_count = 0
+    skipped_duplicates = 0
+    failed_count = 0
+
+    if payload.import_results:
+        for item in rows:
+            domain = str(item.get("domain") or "").strip().lower()
+            if not domain:
+                failed_count += 1
+                continue
+            existing = (
+                await db.execute(
+                    select(Company).where(
+                        Company.team_id == ctx.team.id,
+                        Company.domain == domain,
+                        Company.is_deleted.is_(False),
+                    )
+                )
+            ).scalar_one_or_none()
+            if existing is not None:
+                skipped_duplicates += 1
+                if item.get("apollo_org_id") and not existing.apollo_org_id:
+                    existing.apollo_org_id = str(item["apollo_org_id"])
+                continue
+            db.add(
+                Company(
+                    team_id=ctx.team.id,
+                    name=item.get("name") or domain,
+                    website=item.get("website") or f"https://{domain}",
+                    domain=domain,
+                    industry=item.get("industry") or "Insurance",
+                    country=item.get("country") or "United States",
+                    location=item.get("location"),
+                    employee_count=item.get("employee_count"),
+                    description=item.get("description"),
+                    discovery_source="apollo",
+                    apollo_org_id=item.get("apollo_org_id"),
+                    domain_verification_status="probable",
+                    domain_source="apollo",
+                    discovered_at=datetime.now(timezone.utc),
+                )
+            )
+            created_count += 1
+
+    apollo_row.status = "verified"
+    apollo_row.last_sync_at = datetime.now(timezone.utc)
+    apollo_row.last_error = None
+    await db.commit()
+    return {
+        "message": result.message,
+        "discovered_count": len(rows),
+        "created_count": created_count,
+        "skipped_duplicates": skipped_duplicates,
+        "failed_count": failed_count,
+        "companies": rows,
+        "pagination": {
+            "page": result.details.get("page", payload.page),
+            "per_page": result.details.get("per_page", payload.per_page),
+            "total_entries": result.details.get("total_entries", len(rows)),
+            "total_pages": result.details.get("total_pages", 1),
+        },
+        "rate_limits": result.details.get("rate_limits", {}),
+    }
+
+
 @router.post("/integrations/apollo/people-search")
 async def apollo_people_search(
     payload: ApolloPeopleSearchRequest,
@@ -225,7 +330,16 @@ async def apollo_people_search(
 
     adapter = ApolloAdapter()
     result = await adapter.search_contacts(
-        {"domain": comp.domain, "titles": payload.titles, "per_page": payload.per_page}
+        {
+            "domain": comp.domain,
+            "organization_name": comp.name,
+            "titles": payload.titles,
+            "seniorities": payload.seniorities,
+            "department": payload.department,
+            "location": payload.location,
+            "page": payload.page,
+            "per_page": payload.per_page,
+        }
     )
 
     apollo_row.credits_used_today += result.credits_consumed
@@ -247,28 +361,61 @@ async def apollo_people_search(
         await db.commit()
         raise HTTPException(status_code=400, detail=result.message)
 
-    saved_count = 0
+    existing_keys = {
+        (c.full_name.strip().lower(), c.job_title.strip().lower())
+        for c in (
+            await db.execute(
+                select(Contact).where(
+                    Contact.team_id == ctx.team.id,
+                    Contact.company_id == comp.id,
+                    Contact.is_deleted.is_(False),
+                )
+            )
+        ).scalars().all()
+    }
+    discovered_count = len(result.data or [])
+    created_count = 0
+    skipped_duplicates = 0
+    failed_count = 0
     for person in result.data or []:
-        await create_contact_for_company(
-            db=db,
-            team_id=ctx.team.id,
-            company_id=comp.id,
-            full_name=person["full_name"],
-            job_title=person["job_title"],
-            email=person.get("email"),
-            public_profile_url=person.get("public_profile_url"),
-            apollo_person_id=person.get("apollo_person_id"),
-            data_source="apollo",
-            verification_status=person.get("verification_status", "unverified"),
-            actor_user_id=ctx.user.id,
-        )
-        saved_count += 1
+        try:
+            key = (str(person["full_name"]).strip().lower(), str(person["job_title"]).strip().lower())
+            if key in existing_keys:
+                skipped_duplicates += 1
+                continue
+            await create_contact_for_company(
+                db=db,
+                team_id=ctx.team.id,
+                company_id=comp.id,
+                full_name=person["full_name"],
+                job_title=person["job_title"],
+                email=person.get("email"),
+                public_profile_url=person.get("public_profile_url"),
+                apollo_person_id=person.get("apollo_person_id"),
+                data_source="apollo",
+                # Apollo return alone is never independent email verification
+                verification_status="unverified",
+                actor_user_id=ctx.user.id,
+            )
+            existing_keys.add(key)
+            created_count += 1
+        except Exception:
+            failed_count += 1
 
+    await evaluate_company_qualification(db=db, team_id=ctx.team.id, company_id=comp.id)
     apollo_row.status = "verified"
     apollo_row.last_sync_at = datetime.now(timezone.utc)
     apollo_row.last_error = None
     await db.commit()
-    return {"message": result.message, "contacts_saved": saved_count, "rate_limits": result.details.get("rate_limits", {})}
+    return {
+        "message": result.message,
+        "discovered_count": discovered_count,
+        "contacts_saved": created_count,
+        "created_count": created_count,
+        "skipped_duplicates": skipped_duplicates,
+        "failed_count": failed_count,
+        "rate_limits": result.details.get("rate_limits", {}),
+    }
 
 
 @router.post("/integrations/apollo/reveal-contacts")
@@ -348,7 +495,9 @@ async def apollo_reveal_contacts(
         email = match.get("email")
         if email and "email_not_unlocked" not in str(email):
             contact.email = str(email).strip().lower()
-            contact.verification_status = "source_verified"
+            # Preserve existing manual verification; never claim Apollo alone = verified
+            if contact.verification_status not in {"user_verified"}:
+                contact.verification_status = "unverified"
         if match.get("linkedin_url"):
             contact.public_profile_url = str(match["linkedin_url"])
         revealed += 1
@@ -409,15 +558,16 @@ async def apollo_enrich_company(
             comp.apollo_org_id = str(org["id"])
         if org.get("short_description") and not comp.description:
             comp.description = str(org["short_description"])
-        if org.get("estimated_num_employees"):
+        if org.get("estimated_num_employees") and not comp.employee_count:
             comp.employee_count = int(org["estimated_num_employees"])
-        if org.get("city") or org.get("state"):
+        if (org.get("city") or org.get("state")) and not comp.location:
             comp.location = ", ".join(filter(None, [org.get("city"), org.get("state")]))
 
     apollo_row.status = "verified"
     apollo_row.last_sync_at = datetime.now(timezone.utc)
     apollo_row.last_error = None
     await recalculate_lead_score(db=db, team_id=ctx.team.id, company_id=comp.id, actor_user_id=ctx.user.id)
+    await evaluate_company_qualification(db=db, team_id=ctx.team.id, company_id=comp.id)
     await db.commit()
     return {"message": result.message, "company_id": str(comp.id), "employee_count": comp.employee_count}
 
@@ -454,6 +604,12 @@ async def push_to_clay_webhook(
                 "domain": comp.domain,
                 "website": comp.website,
                 "industry": comp.industry,
+                "insurance_category": comp.insurance_category,
+                "location": comp.location,
+                "employee_count": comp.employee_count,
+                "research_score": comp.research_score,
+                "account_fit_score": comp.account_fit_score,
+                "priority_tier": comp.priority_tier,
             },
             idempotency_key=f"ramain-{comp.id}",
         )
@@ -480,29 +636,71 @@ async def push_to_clay_webhook(
 
 @router.get("/integrations/clay/export-csv")
 async def export_for_clay_csv(
-    min_score: int = 50,
+    min_score: int = 0,
+    qualified_only: bool = False,
     ctx: AuthContext = Depends(get_current_context),
     db: AsyncSession = Depends(get_db),
 ):
-    """Export promising qualified leads for selective manual enrichment in Clay."""
-    rows = (
-        await db.execute(
-            select(Company, Lead)
-            .join(Lead, Lead.company_id == Company.id)
-            .where(
-                Company.team_id == ctx.team.id,
-                Company.is_deleted.is_(False),
-                Lead.is_deleted.is_(False),
-                Lead.current_score >= min_score,
-            )
-            .order_by(Lead.current_score.desc())
+    """Export company records (with research & qualification fields) for selective enrichment in Clay."""
+    from sqlalchemy import or_
+
+    stmt = (
+        select(Company, Lead)
+        .outerjoin(
+            Lead,
+            (Lead.company_id == Company.id) & (Lead.team_id == ctx.team.id) & (Lead.is_deleted.is_(False)),
         )
-    ).all()
+        .where(Company.team_id == ctx.team.id, Company.is_deleted.is_(False))
+    )
+    if qualified_only:
+        stmt = stmt.where(
+            or_(
+                Company.qualification_status == "qualified",
+                Company.priority_tier.in_(["tier_1", "tier_2"]),
+                Lead.is_human_approved.is_(True),
+                Lead.current_score >= max(min_score, 50),
+            )
+        )
+    elif min_score > 0:
+        stmt = stmt.where(
+            or_(
+                Lead.current_score >= min_score,
+                Company.research_score >= min_score,
+                Company.account_fit_score >= min_score,
+            )
+        )
+
+    rows = (await db.execute(stmt.order_by(Company.name.asc()))).all()
 
     buf = io.StringIO()
     writer = csv.writer(buf)
-    writer.writerow(["company_id", "name", "domain", "website", "industry", "country", "score", "priority"])
+    writer.writerow(
+        [
+            "company_id",
+            "name",
+            "domain",
+            "website",
+            "industry",
+            "insurance_category",
+            "country",
+            "location",
+            "employee_count",
+            "research_status",
+            "research_score",
+            "account_fit_score",
+            "qualification_status",
+            "priority_tier",
+            "lead_score",
+            "priority",
+            "pipeline_stage",
+            "workflows",
+        ]
+    )
     for comp, lead in rows:
+        profile = comp.research_profile_json if isinstance(comp.research_profile_json, dict) else {}
+        sec_b = profile.get("B_operational_overview") if isinstance(profile.get("B_operational_overview"), dict) else {}
+        wfs = sec_b.get("publicly_established_workflows") or []
+        wf_text = "; ".join(str(w) for w in wfs) if isinstance(wfs, list) else ""
         writer.writerow(
             [
                 sanitize_csv_cell(v)
@@ -510,11 +708,21 @@ async def export_for_clay_csv(
                     str(comp.id),
                     comp.name,
                     comp.domain,
-                    comp.website,
+                    comp.website or "",
                     comp.industry,
+                    comp.insurance_category or "",
                     comp.country,
-                    lead.current_score,
-                    lead.priority,
+                    comp.location or "",
+                    comp.employee_count if comp.employee_count is not None else "",
+                    comp.research_status or "",
+                    comp.research_score if comp.research_score is not None else "",
+                    comp.account_fit_score if comp.account_fit_score is not None else "",
+                    comp.qualification_status or "",
+                    comp.priority_tier or "",
+                    lead.current_score if lead is not None else 0,
+                    lead.priority if lead is not None else "unqualified",
+                    lead.pipeline_stage if lead is not None else "discovered",
+                    wf_text,
                 ]
             ]
         )
@@ -680,16 +888,48 @@ async def receive_clay_webhook(
     if comp is None:
         raise HTTPException(status_code=404, detail="Company domain not found")
 
-    if payload.get("description"):
+    # Only fill missing fields or avoid overwriting existing verified information with blanks
+    if payload.get("description") and not comp.description:
         comp.description = str(payload["description"])
-    if payload.get("employee_count"):
+    if payload.get("employee_count") and not comp.employee_count:
         try:
             comp.employee_count = int(payload["employee_count"])
         except (TypeError, ValueError):
             pass
-    if payload.get("location"):
+    if payload.get("location") and not comp.location:
         comp.location = str(payload["location"])
+    if payload.get("parent_company") and not comp.parent_company:
+        comp.parent_company = str(payload["parent_company"])
+    if payload.get("sub_industry") and not comp.sub_industry:
+        comp.sub_industry = str(payload["sub_industry"])
     comp.clay_enriched_at = datetime.now(timezone.utc)
+
+    # Support optional enriched contact records from Clay webhook callbacks
+    contacts_payload: List[Dict[str, Any]] = []
+    if isinstance(payload.get("contacts"), list):
+        contacts_payload = [c for c in payload["contacts"] if isinstance(c, dict)]
+    elif isinstance(payload.get("contact"), dict):
+        contacts_payload = [payload["contact"]]
+
+    contacts_added = 0
+    for c_item in contacts_payload:
+        c_name = str(c_item.get("full_name") or c_item.get("name") or "").strip()
+        c_title = str(c_item.get("job_title") or c_item.get("title") or "").strip()
+        if not c_name or not c_title:
+            continue
+        c_email = str(c_item.get("email") or "").strip().lower() or None
+        await create_contact_for_company(
+            db=db,
+            team_id=team_id,
+            company_id=comp.id,
+            full_name=c_name,
+            job_title=c_title,
+            email=c_email,
+            public_profile_url=c_item.get("public_profile_url") or c_item.get("linkedin_url"),
+            data_source="clay",
+            verification_status="unverified",
+        )
+        contacts_added += 1
 
     clay_row_in = (
         await db.execute(select(Integration).where(Integration.team_id == team_id, Integration.provider == "clay"))
@@ -699,18 +939,19 @@ async def receive_clay_webhook(
         clay_row_in.last_sync_at = datetime.now(timezone.utc)
         clay_row_in.last_error = None
     await recalculate_lead_score(db=db, team_id=team_id, company_id=comp.id)
+    await evaluate_company_qualification(db=db, team_id=team_id, company_id=comp.id)
     db.add(
         IntegrationSyncLog(
             team_id=team_id,
             provider="clay",
             operation="webhook_inbound",
             status="success",
-            records_processed=1,
-            details={"domain": domain},
+            records_processed=1 + contacts_added,
+            details={"domain": domain, "contacts_added": contacts_added},
         )
     )
     await db.commit()
-    return {"status": "accepted", "domain": domain}
+    return {"status": "accepted", "domain": domain, "contacts_added": contacts_added}
 
 
 @router.post("/webhooks/n8n/callback")

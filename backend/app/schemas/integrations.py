@@ -62,7 +62,23 @@ class ClayWebhookTriggerRequest(BaseModel):
 class ApolloPeopleSearchRequest(BaseModel):
     company_id: uuid.UUID
     titles: List[str] = []
+    seniorities: List[str] = []
+    department: Optional[str] = None
+    location: Optional[str] = None
+    page: int = Field(default=1, ge=1)
     per_page: int = Field(default=10, ge=1, le=25)
+
+
+class ApolloCompanySearchRequest(BaseModel):
+    industry: Optional[str] = None
+    country: Optional[str] = "United States"
+    size_band: Optional[str] = None
+    domain: Optional[str] = None
+    organization_name: Optional[str] = None
+    keywords: List[str] = []
+    page: int = Field(default=1, ge=1)
+    per_page: int = Field(default=10, ge=1, le=25)
+    import_results: bool = True
 
 
 class ApolloPeopleRevealRequest(BaseModel):
@@ -77,6 +93,8 @@ class DashboardMetricsResponse(BaseModel):
     decision_makers_identified: int
     outreach_drafts: int
     emails_sent: int
+    actual_emails_sent: int = 0
+    mock_emails_sent: int = 0
     replies: int
     positive_replies: int
     meetings: int
@@ -86,4 +104,4 @@ class DashboardMetricsResponse(BaseModel):
     qualification_funnel: List[Dict[str, Any]]
     outreach_performance: List[Dict[str, Any]]
     industry_distribution: List[Dict[str, Any]]
-    conversion_rates: Dict[str, float]
+    conversion_rates: Dict[str, Optional[float]]

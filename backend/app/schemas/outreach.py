@@ -44,6 +44,11 @@ class OutreachDraftResponse(BaseModel):
     evidence_used: List[Dict[str, Any]]
     generation_method: str
     status: str
+    delivery_status: Optional[str] = None
+    is_mock_send: bool = False
+    sending_provider: Optional[str] = None
+    rejected_reason: Optional[str] = None
+    version_number: int = 1
     reply_sentiment: Optional[str] = None
     approved_at: Optional[datetime] = None
     sent_at: Optional[datetime] = None

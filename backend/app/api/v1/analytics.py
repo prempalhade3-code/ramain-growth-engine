@@ -97,8 +97,12 @@ async def get_dashboard_metrics(
     high_priority = sum(1 for l in leads if l.priority == "high")
 
     outreach_drafts = len(drafts)
-    emails_sent = sum(1 for d in drafts if d.status in {"sent_manual", "replied"})
-    unique_contacted_companies = {d.company_id for d in drafts if d.status in {"sent_manual", "replied"}}
+    mock_emails_sent = sum(1 for d in drafts if getattr(d, "is_mock_send", False))
+    actual_emails_sent = sum(
+        1 for d in drafts if d.status in {"sent", "sent_manual", "replied"} and not getattr(d, "is_mock_send", False)
+    )
+    emails_sent = actual_emails_sent + mock_emails_sent
+    unique_contacted_companies = {d.company_id for d in drafts if d.status in {"sent", "sent_manual", "replied"}}
     unique_replied_companies = {d.company_id for d in drafts if d.status == "replied"}
     replies = sum(1 for d in drafts if d.status == "replied")
     positive_replies = sum(1 for d in drafts if d.status == "replied" and d.reply_sentiment == "positive")
@@ -141,14 +145,21 @@ async def get_dashboard_metrics(
         ind_counts[c.industry] += 1
     industry_dist = [{"industry": k, "count": v} for k, v in sorted(ind_counts.items(), key=lambda kv: -kv[1])]
 
-    def pct(num: int, den: int) -> float:
-        return round((num / den) * 100, 1) if den > 0 else 0.0
+    def pct(num: int, den: int) -> Optional[float]:
+        return round((num / den) * 100, 1) if den > 0 else None
+
+    researched_ids = {c.id for c in companies if c.research_status == "completed"}
+    qualified_from_researched = len(researched_ids & qualified_company_ids)
+    replies_from_sent = len(unique_contacted_companies & unique_replied_companies)
+    meetings_from_replies = len(meeting_company_ids & unique_replied_companies)
+    won_company_ids = {l.company_id for l in leads if l.pipeline_stage == "won"}
+    won_from_meetings = len(won_company_ids & meeting_company_ids)
 
     conversion_rates = {
-        "research_to_qualified_pct": pct(qualified_leads, total_companies),
-        "sent_to_reply_pct": pct(replies, emails_sent),
-        "reply_to_meeting_pct": pct(meetings, max(replies, len(unique_replied_companies))),
-        "meeting_to_won_pct": pct(won_customers, meetings),
+        "research_to_qualified_pct": pct(qualified_from_researched, len(researched_ids)),
+        "sent_to_reply_pct": pct(replies_from_sent, len(unique_contacted_companies)),
+        "reply_to_meeting_pct": pct(meetings_from_replies, len(unique_replied_companies)),
+        "meeting_to_won_pct": pct(won_from_meetings, len(meeting_company_ids)),
     }
 
     return DashboardMetricsResponse(
@@ -158,6 +169,8 @@ async def get_dashboard_metrics(
         decision_makers_identified=contacts_count,
         outreach_drafts=outreach_drafts,
         emails_sent=emails_sent,
+        actual_emails_sent=actual_emails_sent,
+        mock_emails_sent=mock_emails_sent,
         replies=replies,
         positive_replies=positive_replies,
         meetings=meetings,
@@ -376,7 +389,9 @@ async def export_outreach_csv(
 
     buf = io.StringIO()
     writer = csv.writer(buf)
-    writer.writerow(["company", "subject", "status", "reply_sentiment", "generation_method", "sent_at", "created_at"])
+    writer.writerow(
+        ["company", "subject", "status", "delivery_status", "is_mock_send", "sending_provider", "reply_sentiment", "generation_method", "sent_at", "created_at"]
+    )
     for draft, comp_name in rows:
         writer.writerow(
             [
@@ -385,6 +400,9 @@ async def export_outreach_csv(
                     comp_name,
                     draft.subject,
                     draft.status,
+                    getattr(draft, "delivery_status", "") or "",
+                    "yes" if getattr(draft, "is_mock_send", False) else "no",
+                    getattr(draft, "sending_provider", "") or "",
                     draft.reply_sentiment or "",
                     draft.generation_method,
                     draft.sent_at.isoformat() if draft.sent_at else "",
