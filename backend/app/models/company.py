@@ -33,6 +33,21 @@ class Company(Base, UUIDTimestampMixin):
     domain: Mapped[str] = mapped_column(String(255), nullable=False, index=True)
     industry: Mapped[str] = mapped_column(String(120), default="Other", nullable=False, index=True)
     sub_industry: Mapped[Optional[str]] = mapped_column(String(120), nullable=True)
+    insurance_category: Mapped[Optional[str]] = mapped_column(
+        String(64), nullable=True, index=True
+    )  # pc_carrier | mga | tpa | insurance_brokerage | claims_management | other
+    business_type: Mapped[Optional[str]] = mapped_column(String(120), nullable=True)
+    us_presence: Mapped[str] = mapped_column(
+        String(32), default="unknown", nullable=False, index=True
+    )  # verified_us | non_us | unknown
+    relevance_classification: Mapped[str] = mapped_column(
+        String(32), default="needs_review", nullable=False, index=True
+    )  # relevant | needs_review | not_relevant
+    relevance_reason: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    discovery_source_url: Mapped[Optional[str]] = mapped_column(String(1000), nullable=True)
+    discovery_evidence: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    scale_indicator: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
+    external_id: Mapped[Optional[str]] = mapped_column(String(120), nullable=True, index=True)
     country: Mapped[str] = mapped_column(String(100), default="United States", nullable=False, index=True)
     location: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
     description: Mapped[Optional[str]] = mapped_column(Text, nullable=True)

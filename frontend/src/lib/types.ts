@@ -29,6 +29,17 @@ export interface Company {
   domain: string;
   industry: string;
   sub_industry?: string | null;
+  insurance_category?: string | null;
+  business_type?: string | null;
+  us_presence?: "verified_us" | "non_us" | "unknown";
+  relevance_classification?: "relevant" | "needs_review" | "not_relevant";
+  relevance_reason?: string | null;
+  discovery_source_url?: string | null;
+  discovery_evidence?: string | null;
+  scale_indicator?: string | null;
+  external_id?: string | null;
+  is_incomplete?: boolean;
+  missing_fields?: string[];
   country: string;
   location?: string | null;
   description?: string | null;

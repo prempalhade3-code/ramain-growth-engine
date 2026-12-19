@@ -9,9 +9,17 @@ from pydantic import BaseModel, Field
 
 class CompanyCreate(BaseModel):
     name: str = Field(min_length=1, max_length=255)
-    website: str = Field(min_length=3, max_length=500)
+    website: Optional[str] = Field(default=None, max_length=500)
     industry: str = Field(default="Insurance", max_length=120)
     sub_industry: Optional[str] = None
+    insurance_category: Optional[str] = None
+    business_type: Optional[str] = None
+    us_presence: Optional[str] = None
+    relevance_classification: Optional[str] = None
+    relevance_reason: Optional[str] = None
+    discovery_evidence: Optional[str] = None
+    scale_indicator: Optional[str] = None
+    external_id: Optional[str] = None
     country: str = Field(default="United States", max_length=100)
     location: Optional[str] = None
     description: Optional[str] = None
@@ -127,6 +135,17 @@ class CompanyResponse(BaseModel):
     domain: str
     industry: str
     sub_industry: Optional[str] = None
+    insurance_category: Optional[str] = None
+    business_type: Optional[str] = None
+    us_presence: str = "unknown"
+    relevance_classification: str = "needs_review"
+    relevance_reason: Optional[str] = None
+    discovery_source_url: Optional[str] = None
+    discovery_evidence: Optional[str] = None
+    scale_indicator: Optional[str] = None
+    external_id: Optional[str] = None
+    is_incomplete: bool = False
+    missing_fields: List[str] = []
     country: str
     location: Optional[str] = None
     description: Optional[str] = None
@@ -165,9 +184,17 @@ class ManualEvidenceCreate(BaseModel):
 
 class BulkCompanyImportItem(BaseModel):
     name: str = Field(min_length=1, max_length=255)
-    website: str = Field(min_length=3, max_length=500)
+    website: Optional[str] = Field(default=None, max_length=500)
     industry: Optional[str] = "Insurance"
     sub_industry: Optional[str] = None
+    insurance_category: Optional[str] = None
+    business_type: Optional[str] = None
+    us_presence: Optional[str] = None
+    relevance_classification: Optional[str] = None
+    relevance_reason: Optional[str] = None
+    discovery_evidence: Optional[str] = None
+    scale_indicator: Optional[str] = None
+    external_id: Optional[str] = None
     country: Optional[str] = "United States"
     location: Optional[str] = None
     description: Optional[str] = None
@@ -179,12 +206,13 @@ class BulkCompanyImportItem(BaseModel):
 
 
 class BulkCompanyImportRequest(BaseModel):
-    items: List[BulkCompanyImportItem] = Field(min_length=1, max_length=50)
+    items: List[BulkCompanyImportItem] = Field(min_length=1, max_length=100)
     trigger_research: bool = False
 
 
 class DiscoverySearchRequest(BaseModel):
     industry: Optional[str] = None
+    insurance_category: Optional[str] = None  # pc_carrier | mga | tpa | insurance_brokerage | claims_management
     country: str = "United States"
     keywords: List[str] = []
     business_categories: List[str] = []
@@ -192,6 +220,7 @@ class DiscoverySearchRequest(BaseModel):
     size_band: Optional[str] = None
     employee_range: Optional[str] = None
     workflows: List[str] = []
-    source: str = "internal"  # internal | apollo | sec_edgar
+    resolve_websites: bool = False
+    source: str = "internal"  # internal | texas_tdi | wikidata | sec_edgar | apollo
     per_page: int = Field(default=25, ge=1, le=50)
     page: int = Field(default=1, ge=1)

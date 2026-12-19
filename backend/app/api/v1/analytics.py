@@ -6,7 +6,8 @@ from collections import defaultdict
 from typing import Any, Dict, List
 
 from fastapi import APIRouter, Depends, Response
-from sqlalchemy import func, select
+from sqlalchemy import func, or_, select
+from typing import Optional
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.deps import AuthContext, get_current_context
@@ -287,20 +288,45 @@ async def export_leads_csv(
 
 @router.get("/reports/export/companies.csv")
 async def export_companies_csv(
+    search: Optional[str] = None,
+    insurance_category: Optional[str] = None,
+    relevance_classification: Optional[str] = None,
     ctx: AuthContext = Depends(get_current_context),
     db: AsyncSession = Depends(get_db),
 ):
-    rows = (
-        await db.execute(
-            select(Company)
-            .where(Company.team_id == ctx.team.id, Company.is_deleted.is_(False))
-            .order_by(Company.discovered_at.desc())
-        )
-    ).scalars().all()
+    stmt = select(Company).where(Company.team_id == ctx.team.id, Company.is_deleted.is_(False))
+    if search:
+        like = f"%{search.strip()}%"
+        stmt = stmt.where(or_(Company.name.ilike(like), Company.domain.ilike(like)))
+    if insurance_category:
+        stmt = stmt.where(Company.insurance_category == insurance_category)
+    if relevance_classification:
+        stmt = stmt.where(Company.relevance_classification == relevance_classification)
+    rows = (await db.execute(stmt.order_by(Company.discovered_at.desc()))).scalars().all()
 
     buf = io.StringIO()
     writer = csv.writer(buf)
-    writer.writerow(["name", "website", "domain", "industry", "country", "location", "employee_count", "source", "research_status", "discovered_at"])
+    writer.writerow(
+        [
+            "name",
+            "website",
+            "domain",
+            "industry",
+            "insurance_category",
+            "business_type",
+            "us_presence",
+            "location",
+            "relevance_classification",
+            "relevance_reason",
+            "scale_indicator",
+            "employee_count",
+            "external_id",
+            "source",
+            "discovery_source_url",
+            "discovery_evidence",
+            "discovered_at",
+        ]
+    )
     for c in rows:
         writer.writerow(
             [
@@ -310,11 +336,18 @@ async def export_companies_csv(
                     c.website,
                     c.domain,
                     c.industry,
-                    c.country,
+                    c.insurance_category or "",
+                    c.business_type or "",
+                    c.us_presence,
                     c.location or "",
+                    c.relevance_classification,
+                    c.relevance_reason or "",
+                    c.scale_indicator or "",
                     c.employee_count or "",
+                    c.external_id or "",
                     c.discovery_source,
-                    c.research_status,
+                    c.discovery_source_url or "",
+                    c.discovery_evidence or "",
                     c.discovered_at.isoformat(),
                 ]
             ]

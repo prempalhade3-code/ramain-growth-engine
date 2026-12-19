@@ -11,6 +11,8 @@ from app.core.deps import AuthContext, get_current_context, require_roles
 from app.db.session import get_db
 from app.integrations.apollo.adapter import ApolloAdapter
 from app.integrations.sec_edgar.adapter import SecEdgarAdapter
+from app.integrations.texas_tdi.adapter import TexasTdiAdapter
+from app.integrations.wikidata.adapter import WikidataAdapter
 from app.models.company import Company, CompanySource, Evidence, OperationalSignal, ResearchJob
 from app.models.crm import Lead
 from app.models.system import Integration, IntegrationSyncLog
@@ -26,7 +28,14 @@ from app.schemas.company import (
     UrlBatchImportRequest,
 )
 from datetime import datetime, timezone
-from app.services.discovery import import_companies_from_csv, normalize_website_and_domain, upsert_company
+from app.services.discovery import (
+    classify_insurance_discovery,
+    compute_company_completeness,
+    import_companies_from_csv,
+    normalize_company_name_key,
+    normalize_website_and_domain,
+    upsert_company,
+)
 from app.services.events import emit_lifecycle_event
 from app.services.job_worker import enqueue_research_job
 
@@ -34,6 +43,7 @@ router = APIRouter(tags=["Companies & Discovery"])
 
 
 def _to_company_response(company: Company, lead: Optional[Lead] = None) -> CompanyResponse:
+    is_incomplete, missing_fields = compute_company_completeness(company)
     return CompanyResponse(
         id=company.id,
         name=company.name,
@@ -41,6 +51,17 @@ def _to_company_response(company: Company, lead: Optional[Lead] = None) -> Compa
         domain=company.domain,
         industry=company.industry,
         sub_industry=company.sub_industry,
+        insurance_category=company.insurance_category,
+        business_type=company.business_type,
+        us_presence=company.us_presence,
+        relevance_classification=company.relevance_classification,
+        relevance_reason=company.relevance_reason,
+        discovery_source_url=company.discovery_source_url,
+        discovery_evidence=company.discovery_evidence,
+        scale_indicator=company.scale_indicator,
+        external_id=company.external_id,
+        is_incomplete=is_incomplete,
+        missing_fields=missing_fields,
         country=company.country,
         location=company.location,
         description=company.description,
@@ -65,10 +86,14 @@ def _to_company_response(company: Company, lead: Optional[Lead] = None) -> Compa
 async def list_companies(
     search: Optional[str] = None,
     industry: Optional[str] = None,
+    insurance_category: Optional[str] = None,
+    relevance_classification: Optional[str] = None,
+    us_presence: Optional[str] = None,
+    incomplete_only: bool = False,
     country: Optional[str] = None,
     research_status: Optional[str] = None,
     discovery_source: Optional[str] = None,
-    sort_by: str = Query(default="discovered_at", pattern="^(discovered_at|name|industry)$"),
+    sort_by: str = Query(default="discovered_at", pattern="^(discovered_at|name|industry|insurance_category|relevance_classification)$"),
     sort_dir: str = Query(default="desc", pattern="^(asc|desc)$"),
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=25, ge=1, le=100),
@@ -91,6 +116,23 @@ async def list_companies(
         )
     if industry:
         stmt = stmt.where(Company.industry == industry)
+    if insurance_category:
+        stmt = stmt.where(Company.insurance_category == insurance_category)
+    if relevance_classification:
+        stmt = stmt.where(Company.relevance_classification == relevance_classification)
+    if us_presence:
+        stmt = stmt.where(Company.us_presence == us_presence)
+    if incomplete_only:
+        stmt = stmt.where(
+            or_(
+                Company.website == "",
+                Company.domain.like("unverified:%"),
+                Company.insurance_category.is_(None),
+                Company.insurance_category == "other",
+                Company.location.is_(None),
+                Company.discovery_source_url.is_(None),
+            )
+        )
     if country:
         stmt = stmt.where(Company.country == country)
     if research_status:
@@ -128,6 +170,14 @@ async def create_company(
             website=payload.website,
             industry=payload.industry,
             sub_industry=payload.sub_industry,
+            insurance_category=payload.insurance_category,
+            business_type=payload.business_type,
+            us_presence=payload.us_presence,
+            relevance_classification=payload.relevance_classification,
+            relevance_reason=payload.relevance_reason,
+            discovery_evidence=payload.discovery_evidence,
+            scale_indicator=payload.scale_indicator,
+            external_id=payload.external_id,
             country=payload.country,
             location=payload.location,
             description=payload.description,
@@ -136,6 +186,7 @@ async def create_company(
             discovery_source=payload.discovery_source,
             source_url=payload.source_url,
             apollo_org_id=payload.apollo_org_id,
+            allow_missing_website=bool(payload.external_id and payload.source_url),
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -291,6 +342,14 @@ async def bulk_import_companies(
                 website=item.website,
                 industry=item.industry or "Insurance",
                 sub_industry=item.sub_industry,
+                insurance_category=item.insurance_category,
+                business_type=item.business_type,
+                us_presence=item.us_presence,
+                relevance_classification=item.relevance_classification,
+                relevance_reason=item.relevance_reason,
+                discovery_evidence=item.discovery_evidence,
+                scale_indicator=item.scale_indicator,
+                external_id=item.external_id,
                 country=item.country or "United States",
                 location=item.location,
                 description=item.description,
@@ -299,6 +358,7 @@ async def bulk_import_companies(
                 discovery_source=item.discovery_source,
                 source_url=item.source_url,
                 apollo_org_id=item.apollo_org_id,
+                allow_missing_website=bool(item.external_id and item.source_url),
             )
             if created:
                 imported_ids.append(company.id)
@@ -418,7 +478,83 @@ async def discovery_search(
     ctx: AuthContext = Depends(get_current_context),
     db: AsyncSession = Depends(get_db),
 ):
-    """Search internal database, free SEC EDGAR public filings, or connected Apollo API."""
+    """Search internal database, Texas TDI Open Data, Wikidata CC0, SEC EDGAR, or Apollo API."""
+    if payload.source in {"texas_tdi", "wikidata"}:
+        adapter = TexasTdiAdapter() if payload.source == "texas_tdi" else WikidataAdapter()
+        res = await adapter.search_companies(payload.model_dump())
+        db.add(
+            IntegrationSyncLog(
+                team_id=ctx.team.id,
+                provider=payload.source,
+                operation="search_companies",
+                status="success" if res.ok else "error",
+                records_processed=len(res.data or []) if isinstance(res.data, list) else 0,
+                credits_consumed=0,
+                error_message=None if res.ok else res.message,
+            )
+        )
+        await db.commit()
+        if not res.ok:
+            raise HTTPException(status_code=502, detail=res.message)
+
+        items = list(res.data or [])
+        if payload.source == "texas_tdi" and payload.resolve_websites:
+            wd = WikidataAdapter()
+            for item in items[:15]:
+                if not item.get("website"):
+                    resolved = await wd.resolve_official_website(str(item.get("name") or ""))
+                    if resolved:
+                        item["website"] = resolved["website"]
+                        item["domain"] = resolved["domain"]
+                        item["needs_website"] = False
+                        if resolved.get("employee_count") and not item.get("employee_count"):
+                            item["employee_count"] = resolved["employee_count"]
+                        if resolved.get("description") and not item.get("description"):
+                            item["description"] = resolved["description"]
+
+        existing_rows = (
+            await db.execute(
+                select(Company.domain, Company.external_id, Company.name).where(
+                    Company.team_id == ctx.team.id, Company.is_deleted.is_(False)
+                )
+            )
+        ).all()
+        existing_domains = {r[0] for r in existing_rows}
+        existing_ext_ids = {r[1] for r in existing_rows if r[1]}
+        existing_name_keys = {normalize_company_name_key(r[2]) for r in existing_rows if r[2]}
+
+        annotated = []
+        for item in items:
+            cat, us_p, rel, rel_reason = classify_insurance_discovery(
+                name=str(item.get("name") or ""),
+                insurance_category=item.get("insurance_category"),
+                sub_industry=item.get("sub_industry"),
+                business_type=item.get("business_type"),
+                description=item.get("description"),
+                country=str(item.get("country") or "United States"),
+                us_presence=item.get("us_presence"),
+                scale_indicator=item.get("scale_indicator"),
+                discovery_evidence=item.get("discovery_evidence"),
+                discovery_source=payload.source,
+            )
+            nk = normalize_company_name_key(str(item.get("name") or ""))
+            dup = bool(
+                (item.get("domain") and item.get("domain") in existing_domains)
+                or (item.get("external_id") and item.get("external_id") in existing_ext_ids)
+                or (nk and nk in existing_name_keys)
+            )
+            annotated.append(
+                {
+                    **item,
+                    "insurance_category": cat,
+                    "us_presence": us_p,
+                    "relevance_classification": rel,
+                    "relevance_reason": rel_reason,
+                    "already_imported": dup,
+                }
+            )
+        return {"source": payload.source, "results": annotated, "pagination": res.details, "message": res.message}
+
     if payload.source == "sec_edgar":
         sec = SecEdgarAdapter()
         res = await sec.search_companies(payload.model_dump())
