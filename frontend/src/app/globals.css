@@ -3,29 +3,67 @@
 @tailwind utilities;
 
 :root {
-  --background: 210 20% 98%;
+  --background: 220 20% 98%;
   --foreground: 222 47% 11%;
   --card: 0 0% 100%;
   --card-foreground: 222 47% 11%;
-  --primary: 239 84% 58%;
+  --primary: 231 66% 48%;
   --primary-foreground: 0 0% 100%;
-  --secondary: 214 32% 95%;
+  --secondary: 220 18% 95%;
   --secondary-foreground: 222 47% 11%;
-  --muted: 214 25% 94%;
-  --muted-foreground: 215 16% 45%;
-  --accent: 214 32% 95%;
+  --muted: 220 16% 94%;
+  --muted-foreground: 215 19% 38%;
+  --accent: 220 18% 95%;
   --accent-foreground: 222 47% 11%;
-  --destructive: 0 74% 52%;
+  --destructive: 0 72% 48%;
   --destructive-foreground: 0 0% 100%;
-  --border: 214 24% 89%;
-  --input: 214 24% 86%;
-  --ring: 239 84% 58%;
+  --border: 214 22% 88%;
+  --input: 214 22% 84%;
+  --ring: 231 66% 48%;
   --radius: 0.5rem;
+}
+
+* {
+  border-color: hsl(var(--border));
 }
 
 body {
   background-color: hsl(var(--background));
   color: hsl(var(--foreground));
-  font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", Roboto, sans-serif;
+  font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  font-size: 15px;
+  line-height: 1.55;
   -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+table th {
+  font-size: 13px;
+  font-weight: 500;
+  color: hsl(var(--muted-foreground));
+  letter-spacing: 0.01em;
+}
+
+table td {
+  font-size: 14px;
+  line-height: 1.5;
+}
+
+/* Subtle horizontal scrollbar for Kanban and wide tables */
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: hsl(214 18% 82%);
+  border-radius: 9999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: hsl(215 16% 68%);
 }

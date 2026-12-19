@@ -201,7 +201,12 @@ export interface OutreachDraft {
   targeting_reason: string;
   evidence_used: Array<{ evidence_id: string; source_url: string; page_type: string; excerpt: string }>;
   generation_method: string;
-  status: "draft" | "approved" | "sent_manual" | "replied" | "archived";
+  status: "draft" | "approved" | "sent" | "sent_manual" | "replied" | "rejected" | "archived";
+  delivery_status?: string | null;
+  is_mock_send?: boolean;
+  sending_provider?: string | null;
+  rejected_reason?: string | null;
+  version_number?: number;
   reply_sentiment?: string | null;
   approved_at?: string | null;
   sent_at?: string | null;
@@ -250,6 +255,8 @@ export interface DashboardMetrics {
   decision_makers_identified: number;
   outreach_drafts: number;
   emails_sent: number;
+  actual_emails_sent?: number;
+  mock_emails_sent?: number;
   replies: number;
   positive_replies: number;
   meetings: number;
@@ -259,5 +266,5 @@ export interface DashboardMetrics {
   qualification_funnel: Array<{ stage: string; count: number }>;
   outreach_performance: Array<{ metric: string; count: number }>;
   industry_distribution: Array<{ industry: string; count: number }>;
-  conversion_rates: Record<string, number>;
+  conversion_rates: Record<string, number | null>;
 }

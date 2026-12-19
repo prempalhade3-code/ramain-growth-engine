@@ -1,26 +1,49 @@
 "use client";
 
 import React, { useState } from "react";
+import Link from "next/link";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { FileUp, Plus, Search, Trash2, Users } from "lucide-react";
 import { apiFetch } from "@/lib/api";
 import type { Company, Contact, PaginatedResponse } from "@/lib/types";
 import { AppShell } from "@/components/layout/app-shell";
 import { Badge } from "@/components/ui/badge";
+import { Banner } from "@/components/ui/banner";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { EmptyState } from "@/components/ui/empty-state";
 import { Input, Select } from "@/components/ui/input";
+import { Modal } from "@/components/ui/modal";
+
+function sourceLabel(src?: string): string {
+  if (!src) return "Manual";
+  const map: Record<string, string> = {
+    manual: "Manual",
+    apollo: "Apollo",
+    clay: "Clay",
+    website_leadership: "Suggested",
+    public_website: "Suggested",
+    csv_import: "CSV Import",
+  };
+  return map[src] || src.replace(/_/g, " ");
+}
+
+function isVerifiedStatus(status?: string): boolean {
+  return status === "user_verified" || status === "source_verified" || status === "verified";
+}
 
 export default function ContactsPage() {
   const qc = useQueryClient();
   const [search, setSearch] = useState("");
+  const [addOpen, setAddOpen] = useState(false);
+  const [apolloOpen, setApolloOpen] = useState(false);
   const [companyId, setCompanyId] = useState("");
   const [fullName, setFullName] = useState("");
   const [jobTitle, setJobTitle] = useState("");
   const [email, setEmail] = useState("");
   const [workflow, setWorkflow] = useState("");
   const [profileUrl, setProfileUrl] = useState("");
+  const [emailVerifiedByUser, setEmailVerifiedByUser] = useState(false);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [errMsg, setErrMsg] = useState<string | null>(null);
   const [selectedApolloIds, setSelectedApolloIds] = useState<string[]>([]);
@@ -41,9 +64,18 @@ export default function ContactsPage() {
 
   const { data: recommendedTitles } = useQuery({
     queryKey: ["recommended-titles", companyId],
-    enabled: Boolean(companyId),
+    enabled: Boolean(companyId) && (addOpen || apolloOpen),
     queryFn: () => apiFetch<string[]>(`/contacts/recommend-titles/${companyId}`),
   });
+
+  const resetForm = () => {
+    setFullName("");
+    setJobTitle("");
+    setEmail("");
+    setWorkflow("");
+    setProfileUrl("");
+    setEmailVerifiedByUser(false);
+  };
 
   const createContact = useMutation({
     mutationFn: () =>
@@ -51,42 +83,49 @@ export default function ContactsPage() {
         method: "POST",
         body: JSON.stringify({
           company_id: companyId,
-          full_name: fullName,
-          job_title: jobTitle,
-          email: email || undefined,
-          public_profile_url: profileUrl || undefined,
-          associated_workflow: workflow || undefined,
+          full_name: fullName.trim(),
+          job_title: jobTitle.trim(),
+          email: email.trim() || undefined,
+          public_profile_url: profileUrl.trim() || undefined,
+          associated_workflow: workflow.trim() || undefined,
           data_source: "manual",
-          verification_status: email ? "user_verified" : "unverified",
+          // Never mark an email verified automatically without explicit user verification
+          verification_status: email.trim() && emailVerifiedByUser ? "user_verified" : "unverified",
         }),
       }),
     onSuccess: (c) => {
       setErrMsg(null);
-      setStatusMsg(`Added decision-maker ${c.full_name} (${c.job_title}).`);
-      setFullName("");
-      setJobTitle("");
-      setEmail("");
-      setProfileUrl("");
+      setStatusMsg(`Saved contact ${c.full_name} (${c.job_title}).`);
+      resetForm();
+      setAddOpen(false);
       qc.invalidateQueries({ queryKey: ["contacts"] });
     },
-    onError: (err: Error) => setErrMsg(err.message),
+    onError: (err: Error) => setErrMsg(err.message || "Could not save contact."),
   });
 
   const apolloSearch = useMutation({
     mutationFn: () =>
-      apiFetch<{ message: string; contacts_saved: number }>("/integrations/apollo/people-search", {
-        method: "POST",
-        body: JSON.stringify({
-          company_id: companyId,
-          titles: recommendedTitles || [],
-        }),
-      }),
+      apiFetch<{ message: string; discovered_count?: number; created_count?: number; contacts_saved?: number }>(
+        "/integrations/apollo/people-search",
+        {
+          method: "POST",
+          body: JSON.stringify({
+            company_id: companyId,
+            titles: recommendedTitles || [],
+          }),
+        }
+      ),
     onSuccess: (res) => {
       setErrMsg(null);
-      setStatusMsg(`${res.message} (${res.contacts_saved} saved)`);
+      const added = res.created_count ?? res.contacts_saved ?? 0;
+      setStatusMsg(`Apollo search completed. ${added} contact(s) saved.`);
+      setApolloOpen(false);
       qc.invalidateQueries({ queryKey: ["contacts"] });
     },
-    onError: (err: Error) => setErrMsg(err.message),
+    onError: (err: Error) =>
+      setErrMsg(
+        err.message || "Apollo people search is unavailable with the current account permissions."
+      ),
   });
 
   const csvUpload = useMutation({
@@ -100,23 +139,29 @@ export default function ContactsPage() {
     },
     onSuccess: (res) => {
       setErrMsg(null);
-      setStatusMsg(`Imported ${res.imported_count} contacts (${res.error_count} errors).`);
+      setStatusMsg(`Imported ${res.imported_count} contact(s). Errors: ${res.error_count}.`);
       qc.invalidateQueries({ queryKey: ["contacts"] });
     },
-    onError: (err: Error) => setErrMsg(err.message),
+    onError: () => setErrMsg("Unable to import CSV. Confirm the file matches the expected columns."),
   });
 
   const updateVerification = useMutation({
     mutationFn: ({ id, status }: { id: string; status: string }) =>
       apiFetch(`/contacts/${id}`, { method: "PATCH", body: JSON.stringify({ verification_status: status }) }),
-    onSuccess: () => qc.invalidateQueries({ queryKey: ["contacts"] }),
-    onError: (err: Error) => setErrMsg(err.message),
+    onSuccess: () => {
+      setStatusMsg("Contact verification updated.");
+      qc.invalidateQueries({ queryKey: ["contacts"] });
+    },
+    onError: () => setErrMsg("Could not update verification status."),
   });
 
   const deleteContact = useMutation({
     mutationFn: (id: string) => apiFetch(`/contacts/${id}`, { method: "DELETE" }),
-    onSuccess: () => qc.invalidateQueries({ queryKey: ["contacts"] }),
-    onError: (err: Error) => setErrMsg(err.message),
+    onSuccess: () => {
+      setStatusMsg("Contact removed.");
+      qc.invalidateQueries({ queryKey: ["contacts"] });
+    },
+    onError: () => setErrMsg("Could not remove contact."),
   });
 
   const revealApolloContacts = useMutation({
@@ -133,226 +178,197 @@ export default function ContactsPage() {
       ),
     onSuccess: (res) => {
       setErrMsg(null);
-      setStatusMsg(`${res.message} (Credits used: ${res.credits_consumed})`);
+      setStatusMsg(`Revealed ${res.revealed_count} contact(s). Credits used: ${res.credits_consumed}.`);
       setSelectedApolloIds([]);
       qc.invalidateQueries({ queryKey: ["contacts"] });
     },
-    onError: (err: Error) => setErrMsg(err.message),
+    onError: (err: Error) => setErrMsg(err.message || "Could not reveal selected contacts."),
   });
 
   return (
     <AppShell
-      title="Decision-Makers & Contacts"
-      subtitle="Workflow-aligned buyers with explicit source provenance and verification status"
+      title="Contacts"
+      subtitle="Manage decision-makers, sources, and verification status"
       actions={
-        <Input
-          className="w-56"
-          placeholder="Search contacts or titles..."
-          value={search}
-          onChange={(e) => setSearch(e.target.value)}
-        />
+        <div className="flex flex-wrap items-center gap-2.5">
+          <label className="inline-flex h-9 cursor-pointer items-center gap-2 rounded-md border border-border bg-card px-3.5 text-sm font-medium text-foreground transition-colors hover:bg-accent">
+            <FileUp className="h-4 w-4" />
+            Import CSV
+            <input
+              type="file"
+              accept=".csv"
+              className="hidden"
+              onChange={(e) => {
+                const file = e.target.files?.[0];
+                if (file) csvUpload.mutate(file);
+              }}
+            />
+          </label>
+          <Button size="sm" variant="outline" onClick={() => setApolloOpen(true)}>
+            <Search className="h-4 w-4" />
+            Find via Apollo
+          </Button>
+          <Button
+            size="sm"
+            onClick={() => {
+              resetForm();
+              setAddOpen(true);
+            }}
+          >
+            <Plus className="h-4 w-4" />
+            Add Contact
+          </Button>
+        </div>
       }
     >
       <div className="space-y-6">
-        {statusMsg && (
-          <div className="rounded-md border border-emerald-200 bg-emerald-50 px-4 py-2.5 text-xs text-emerald-800">
-            {statusMsg}
-          </div>
-        )}
-        {errMsg && (
-          <div className="rounded-md border border-rose-200 bg-rose-50 px-4 py-2.5 text-xs text-rose-700">
-            {errMsg}
-          </div>
-        )}
+        {statusMsg && <Banner tone="success" message={statusMsg} onDismiss={() => setStatusMsg(null)} />}
+        {errMsg && <Banner tone="error" message={errMsg} onDismiss={() => setErrMsg(null)} />}
+
+        <div className="flex flex-wrap items-center justify-between gap-4">
+          <Input
+            className="w-full max-w-sm"
+            placeholder="Search by name, title, or email"
+            value={search}
+            onChange={(e) => setSearch(e.target.value)}
+            aria-label="Search contacts"
+          />
+          {selectedApolloIds.length > 0 && (
+            <Button
+              size="sm"
+              variant="outline"
+              disabled={revealApolloContacts.isPending}
+              onClick={() => {
+                if (
+                  window.confirm(
+                    `Reveal emails for ${selectedApolloIds.length} Apollo contact(s)? This consumes Apollo credits.`
+                  )
+                ) {
+                  revealApolloContacts.mutate();
+                }
+              }}
+            >
+              Reveal Selected Emails ({selectedApolloIds.length})
+            </Button>
+          )}
+        </div>
 
         <Card>
           <CardHeader>
-            <CardTitle>Add or Discover Decision-Maker</CardTitle>
+            <CardTitle>Contacts ({contactsPage?.total ?? 0})</CardTitle>
             <CardDescription>
-              Select a company to view recommended buyer titles for its detected operational workflows
+              Email addresses remain marked unverified until confirmed by a source or manual review.
             </CardDescription>
           </CardHeader>
-          <CardContent className="space-y-4">
-            <div className="grid gap-3 md:grid-cols-3">
-              <div>
-                <label className="mb-1 block text-xs font-medium">Company</label>
-                <Select value={companyId} onChange={(e) => setCompanyId(e.target.value)}>
-                  <option value="">Select company...</option>
-                  {companiesPage?.items.map((c) => (
-                    <option key={c.id} value={c.id}>
-                      {c.name} ({c.domain})
-                    </option>
-                  ))}
-                </Select>
-              </div>
-              <div>
-                <label className="mb-1 block text-xs font-medium">Full Name</label>
-                <Input placeholder="Jordan Ellis" value={fullName} onChange={(e) => setFullName(e.target.value)} />
-              </div>
-              <div>
-                <label className="mb-1 block text-xs font-medium">Job Title</label>
-                <Input placeholder="VP of Insurance Operations" value={jobTitle} onChange={(e) => setJobTitle(e.target.value)} />
-              </div>
-              <div>
-                <label className="mb-1 block text-xs font-medium">Business Email (optional)</label>
-                <Input placeholder="jordan@company.com" value={email} onChange={(e) => setEmail(e.target.value)} />
-              </div>
-              <div>
-                <label className="mb-1 block text-xs font-medium">Associated Workflow</label>
-                <Input placeholder="Broker-carrier portal transfer" value={workflow} onChange={(e) => setWorkflow(e.target.value)} />
-              </div>
-              <div>
-                <label className="mb-1 block text-xs font-medium">Public Profile URL</label>
-                <Input placeholder="https://company.com/leadership" value={profileUrl} onChange={(e) => setProfileUrl(e.target.value)} />
-              </div>
-            </div>
-
-            {recommendedTitles && recommendedTitles.length > 0 && (
-              <div className="flex flex-wrap items-center gap-1.5 text-xs">
-                <span className="font-medium text-muted-foreground">Recommended titles:</span>
-                {recommendedTitles.map((t) => (
-                  <button
-                    key={t}
-                    type="button"
-                    onClick={() => setJobTitle(t)}
-                    className="rounded-md border border-border bg-secondary px-2 py-0.5 text-[11px] hover:bg-accent"
-                  >
-                    {t}
-                  </button>
-                ))}
-              </div>
-            )}
-
-            <div className="flex flex-wrap gap-2">
-              <Button
-                onClick={() => createContact.mutate()}
-                disabled={!companyId || !fullName.trim() || !jobTitle.trim() || createContact.isPending}
-              >
-                <Plus className="h-4 w-4" />
-                Save Contact
-              </Button>
-              <Button
-                variant="outline"
-                onClick={() => apolloSearch.mutate()}
-                disabled={!companyId || apolloSearch.isPending}
-              >
-                <Search className="h-4 w-4" />
-                Search Apollo Decision-Makers
-              </Button>
-              <label className="inline-flex h-9 cursor-pointer items-center gap-2 rounded-md border border-border bg-card px-4 text-sm font-medium hover:bg-accent">
-                <FileUp className="h-4 w-4" />
-                Import Contacts CSV
-                <input
-                  type="file"
-                  accept=".csv"
-                  className="hidden"
-                  onChange={(e) => {
-                    const file = e.target.files?.[0];
-                    if (file) csvUpload.mutate(file);
-                  }}
-                />
-              </label>
-            </div>
-          </CardContent>
-        </Card>
-
-        <Card>
-          <CardHeader>
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <CardTitle>Stored Contacts ({contactsPage?.total ?? 0})</CardTitle>
-              {selectedApolloIds.length > 0 && (
-                <Button
-                  size="sm"
-                  variant="outline"
-                  disabled={revealApolloContacts.isPending}
-                  onClick={() => {
-                    if (
-                      window.confirm(
-                        `Reveal ${selectedApolloIds.length} Apollo contact(s)? This consumes Apollo enrichment credits.`
-                      )
-                    ) {
-                      revealApolloContacts.mutate();
-                    }
-                  }}
-                >
-                  Reveal Selected Emails ({selectedApolloIds.length})
-                </Button>
-              )}
-            </div>
-          </CardHeader>
-          <CardContent>
+          <CardContent className="p-0">
             {isLoading ? (
-              <p className="text-xs text-muted-foreground">Loading contacts...</p>
+              <p className="p-6 text-sm text-muted-foreground">Loading contacts...</p>
             ) : !contactsPage || contactsPage.items.length === 0 ? (
-              <EmptyState
-                icon={Users}
-                title="No contacts stored yet"
-                description="Add decision-makers manually, extract them from public leadership pages, or query Apollo."
-              />
+              <div className="p-6">
+                <EmptyState
+                  icon={Users}
+                  title="No contacts yet"
+                  description="Add a contact or import a CSV to start tracking decision-makers."
+                  action={
+                    <Button
+                      onClick={() => {
+                        resetForm();
+                        setAddOpen(true);
+                      }}
+                    >
+                      <Plus className="h-4 w-4" />
+                      Add Contact
+                    </Button>
+                  }
+                />
+              </div>
             ) : (
               <div className="overflow-x-auto">
-                <table className="w-full text-left text-xs">
-                  <thead className="border-b border-border text-muted-foreground">
+                <table className="w-full text-left">
+                  <thead className="border-b border-border bg-muted/40">
                     <tr>
-                      <th className="py-2 pr-2 font-medium"></th>
-                      <th className="py-2 pr-4 font-medium">Name</th>
-                      <th className="py-2 pr-4 font-medium">Title</th>
-                      <th className="py-2 pr-4 font-medium">Company</th>
-                      <th className="py-2 pr-4 font-medium">Email</th>
-                      <th className="py-2 pr-4 font-medium">Workflow &amp; Rationale</th>
-                      <th className="py-2 pr-4 font-medium">Source</th>
-                      <th className="py-2 pr-4 font-medium">Verification</th>
-                      <th className="py-2 text-right font-medium">Actions</th>
+                      <th className="w-10 px-4 py-3.5" aria-label="Select" />
+                      <th className="px-4 py-3.5">Full name</th>
+                      <th className="px-4 py-3.5">Job title</th>
+                      <th className="px-4 py-3.5">Company</th>
+                      <th className="px-4 py-3.5">Business email</th>
+                      <th className="px-4 py-3.5">Source</th>
+                      <th className="px-4 py-3.5">Verification</th>
+                      <th className="px-4 py-3.5">Last updated</th>
+                      <th className="px-6 py-3.5 text-right">Actions</th>
                     </tr>
                   </thead>
-                  <tbody className="divide-y divide-border/70">
-                    {contactsPage.items.map((c) => (
-                      <tr key={c.id}>
-                        <td className="py-2.5 pr-2">
-                          {c.apollo_person_id ? (
-                            <input
-                              type="checkbox"
-                              checked={selectedApolloIds.includes(c.id)}
-                              onChange={(e) =>
-                                setSelectedApolloIds((prev) =>
-                                  e.target.checked ? [...prev, c.id] : prev.filter((x) => x !== c.id)
-                                )
-                              }
-                            />
-                          ) : null}
-                        </td>
-                        <td className="py-2.5 pr-4 font-medium">{c.full_name}</td>
-                        <td className="py-2.5 pr-4">{c.job_title}</td>
-                        <td className="py-2.5 pr-4">{c.company_name || "—"}</td>
-                        <td className="py-2.5 pr-4">{c.email || "—"}</td>
-                        <td className="py-2.5 pr-4 max-w-xs">
-                          <div>{c.associated_workflow || "—"}</div>
-                          {c.relevance_rationale && (
-                            <div className="text-[10px] text-muted-foreground">{c.relevance_rationale}</div>
-                          )}
-                        </td>
-                        <td className="py-2.5 pr-4">
-                          <Badge tone="outline">{c.data_source}</Badge>
-                        </td>
-                        <td className="py-2.5 pr-4">
-                          <Select
-                            className="h-7 w-36 text-[11px]"
-                            value={c.verification_status}
-                            onChange={(e) => updateVerification.mutate({ id: c.id, status: e.target.value })}
-                          >
-                            <option value="unverified">unverified</option>
-                            <option value="source_verified">source_verified</option>
-                            <option value="user_verified">user_verified</option>
-                            <option value="bounced">bounced</option>
-                          </Select>
-                        </td>
-                        <td className="py-2.5 text-right">
-                          <Button size="sm" variant="ghost" onClick={() => deleteContact.mutate(c.id)}>
-                            <Trash2 className="h-3.5 w-3.5 text-rose-600" />
-                          </Button>
-                        </td>
-                      </tr>
-                    ))}
+                  <tbody className="divide-y divide-border">
+                    {contactsPage.items.map((c) => {
+                      const verified = isVerifiedStatus(c.verification_status);
+                      return (
+                        <tr key={c.id} className="hover:bg-muted/30">
+                          <td className="px-4 py-4">
+                            {c.apollo_person_id ? (
+                              <input
+                                type="checkbox"
+                                aria-label={`Select ${c.full_name}`}
+                                checked={selectedApolloIds.includes(c.id)}
+                                onChange={(e) =>
+                                  setSelectedApolloIds((prev) =>
+                                    e.target.checked ? [...prev, c.id] : prev.filter((x) => x !== c.id)
+                                  )
+                                }
+                              />
+                            ) : null}
+                          </td>
+                          <td className="px-4 py-4 font-medium text-foreground">{c.full_name}</td>
+                          <td className="px-4 py-4 text-muted-foreground">{c.job_title}</td>
+                          <td className="px-4 py-4">
+                            <Link href={`/companies/${c.company_id}`} className="text-foreground hover:text-primary">
+                              {c.company_name || "View company"}
+                            </Link>
+                          </td>
+                          <td className="px-4 py-4 text-muted-foreground">{c.email || "Not provided"}</td>
+                          <td className="px-4 py-4">
+                            <Badge tone="outline">{sourceLabel(c.data_source)}</Badge>
+                          </td>
+                          <td className="px-4 py-4">
+                            <Badge tone={verified ? "success" : "warning"}>
+                              {verified ? "Verified" : "Unverified"}
+                            </Badge>
+                          </td>
+                          <td className="px-4 py-4 text-muted-foreground">
+                            {c.collected_at ? new Date(c.collected_at).toLocaleDateString() : "—"}
+                          </td>
+                          <td className="px-6 py-4 text-right">
+                            <div className="flex justify-end gap-1.5">
+                              {c.email && (
+                                <Button
+                                  size="sm"
+                                  variant="outline"
+                                  onClick={() =>
+                                    updateVerification.mutate({
+                                      id: c.id,
+                                      status: verified ? "unverified" : "user_verified",
+                                    })
+                                  }
+                                >
+                                  {verified ? "Mark Unverified" : "Verify"}
+                                </Button>
+                              )}
+                              <Button
+                                size="sm"
+                                variant="ghost"
+                                aria-label={`Delete ${c.full_name}`}
+                                onClick={() => {
+                                  if (window.confirm(`Remove contact "${c.full_name}"?`)) {
+                                    deleteContact.mutate(c.id);
+                                  }
+                                }}
+                              >
+                                <Trash2 className="h-4 w-4 text-muted-foreground hover:text-rose-600" />
+                              </Button>
+                            </div>
+                          </td>
+                        </tr>
+                      );
+                    })}
                   </tbody>
                 </table>
               </div>
@@ -360,6 +376,191 @@ export default function ContactsPage() {
           </CardContent>
         </Card>
       </div>
+
+      {/* Add Contact Modal */}
+      <Modal
+        open={addOpen}
+        onClose={() => setAddOpen(false)}
+        title="Add Contact"
+        description="Record a decision-maker associated with a company in your workspace."
+      >
+        <form
+          className="space-y-5"
+          onSubmit={(e) => {
+            e.preventDefault();
+            createContact.mutate();
+          }}
+        >
+          <div className="space-y-2">
+            <label htmlFor="contact-company" className="block text-sm font-medium text-foreground">
+              Company
+            </label>
+            <Select
+              id="contact-company"
+              required
+              value={companyId}
+              onChange={(e) => setCompanyId(e.target.value)}
+            >
+              <option value="">Select a company</option>
+              {companiesPage?.items.map((c) => (
+                <option key={c.id} value={c.id}>
+                  {c.name} ({c.domain})
+                </option>
+              ))}
+            </Select>
+          </div>
+
+          <div className="grid gap-4 sm:grid-cols-2">
+            <div className="space-y-2">
+              <label htmlFor="contact-name" className="block text-sm font-medium text-foreground">
+                Full name
+              </label>
+              <Input
+                id="contact-name"
+                required
+                placeholder="Enter full name"
+                value={fullName}
+                onChange={(e) => setFullName(e.target.value)}
+              />
+            </div>
+            <div className="space-y-2">
+              <label htmlFor="contact-title" className="block text-sm font-medium text-foreground">
+                Job title
+              </label>
+              <Input
+                id="contact-title"
+                required
+                placeholder="e.g. VP of Operations"
+                value={jobTitle}
+                onChange={(e) => setJobTitle(e.target.value)}
+              />
+            </div>
+          </div>
+
+          {recommendedTitles && recommendedTitles.length > 0 && (
+            <div className="space-y-2">
+              <span className="text-[13px] font-medium text-muted-foreground">Suggested titles for this company</span>
+              <div className="flex flex-wrap gap-2">
+                {recommendedTitles.map((t) => (
+                  <button
+                    key={t}
+                    type="button"
+                    onClick={() => setJobTitle(t)}
+                    className="rounded-md border border-border bg-secondary px-2.5 py-1 text-[13px] text-foreground hover:bg-accent"
+                  >
+                    {t}
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+
+          <div className="grid gap-4 sm:grid-cols-2">
+            <div className="space-y-2">
+              <label htmlFor="contact-email" className="block text-sm font-medium text-foreground">
+                Business email (optional)
+              </label>
+              <Input
+                id="contact-email"
+                type="email"
+                placeholder="name@company.com"
+                value={email}
+                onChange={(e) => {
+                  setEmail(e.target.value);
+                  if (!e.target.value.trim()) setEmailVerifiedByUser(false);
+                }}
+              />
+            </div>
+            <div className="space-y-2">
+              <label htmlFor="contact-workflow" className="block text-sm font-medium text-foreground">
+                Associated workflow (optional)
+              </label>
+              <Input
+                id="contact-workflow"
+                placeholder="e.g. Claims intake"
+                value={workflow}
+                onChange={(e) => setWorkflow(e.target.value)}
+              />
+            </div>
+          </div>
+
+          <div className="space-y-2">
+            <label htmlFor="contact-profile" className="block text-sm font-medium text-foreground">
+              Public profile URL (optional)
+            </label>
+            <Input
+              id="contact-profile"
+              type="url"
+              placeholder="https://company.com/leadership"
+              value={profileUrl}
+              onChange={(e) => setProfileUrl(e.target.value)}
+            />
+          </div>
+
+          {email.trim() && (
+            <label className="flex items-start gap-2.5 rounded-md border border-border bg-muted/40 p-3.5 text-sm">
+              <input
+                type="checkbox"
+                className="mt-1"
+                checked={emailVerifiedByUser}
+                onChange={(e) => setEmailVerifiedByUser(e.target.checked)}
+              />
+              <span className="text-foreground">
+                I have confirmed this business email address is accurate. Leave unchecked to save it as unverified.
+              </span>
+            </label>
+          )}
+
+          <div className="flex justify-end gap-2.5 border-t border-border pt-5">
+            <Button type="button" variant="outline" onClick={() => setAddOpen(false)}>
+              Cancel
+            </Button>
+            <Button
+              type="submit"
+              disabled={!companyId || !fullName.trim() || !jobTitle.trim() || createContact.isPending}
+            >
+              {createContact.isPending ? "Saving..." : "Save Contact"}
+            </Button>
+          </div>
+        </form>
+      </Modal>
+
+      {/* Apollo People Search Modal */}
+      <Modal
+        open={apolloOpen}
+        onClose={() => setApolloOpen(false)}
+        title="Find Contacts via Apollo"
+        description="Search uses zero-credit preview endpoints when permitted by your Apollo plan. Email reveal always requires confirmation."
+        size="md"
+      >
+        <div className="space-y-5">
+          <div className="space-y-2">
+            <label htmlFor="apollo-company" className="block text-sm font-medium text-foreground">
+              Select company
+            </label>
+            <Select id="apollo-company" value={companyId} onChange={(e) => setCompanyId(e.target.value)}>
+              <option value="">Choose a company</option>
+              {companiesPage?.items.map((c) => (
+                <option key={c.id} value={c.id}>
+                  {c.name} ({c.domain})
+                </option>
+              ))}
+            </Select>
+          </div>
+          <Banner
+            tone="info"
+            message="If your Apollo plan restricts people search, use Add Contact or Import CSV instead. No credits are spent without explicit confirmation."
+          />
+          <div className="flex justify-end gap-2.5 border-t border-border pt-4">
+            <Button variant="outline" onClick={() => setApolloOpen(false)}>
+              Cancel
+            </Button>
+            <Button disabled={!companyId || apolloSearch.isPending} onClick={() => apolloSearch.mutate()}>
+              {apolloSearch.isPending ? "Searching..." : "Search Apollo"}
+            </Button>
+          </div>
+        </div>
+      </Modal>
     </AppShell>
   );
 }

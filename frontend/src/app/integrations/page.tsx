@@ -2,14 +2,15 @@
 
 import React, { useEffect, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { CheckCircle2, Download, Plug, RefreshCw, Send, XCircle } from "lucide-react";
+import { Download, RefreshCw } from "lucide-react";
 import { apiFetch, downloadCsv } from "@/lib/api";
-import type { Company, IntegrationItem, PaginatedResponse } from "@/lib/types";
+import type { IntegrationItem } from "@/lib/types";
 import { AppShell } from "@/components/layout/app-shell";
 import { Badge } from "@/components/ui/badge";
+import { Banner } from "@/components/ui/banner";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
-import { Input, Select } from "@/components/ui/input";
+import { Input } from "@/components/ui/input";
 
 interface SyncLog {
   id: string;
@@ -22,23 +23,93 @@ interface SyncLog {
   created_at: string;
 }
 
+const PROVIDER_META: Record<string, { name: string; purpose: string; capabilityLabels: string[] }> = {
+  apollo: {
+    name: "Apollo",
+    purpose: "Search companies and decision-makers according to your Apollo plan permissions.",
+    capabilityLabels: ["Company search", "Contact search", "Manual company enrichment"],
+  },
+  clay: {
+    name: "Clay",
+    purpose: "Enrich company and contact records via CSV export/import or an optional webhook.",
+    capabilityLabels: ["CSV export & import", "Outbound webhook", "Inbound enrichment callback"],
+  },
+  hubspot: {
+    name: "HubSpot",
+    purpose: "Optional external CRM sync for companies, contacts, and deals.",
+    capabilityLabels: ["Company sync", "Contact sync", "Deal sync"],
+  },
+  n8n: {
+    name: "n8n",
+    purpose: "Optional workflow automation for scheduled reminders and lifecycle events.",
+    capabilityLabels: ["Outbound webhooks", "Inbound callbacks"],
+  },
+  posthog: {
+    name: "PostHog",
+    purpose: "Optional product analytics without sending personal contact data.",
+    capabilityLabels: ["Workspace usage events"],
+  },
+  email: {
+    name: "Email",
+    purpose: "Optional email delivery connection. Direct sending stays disabled by default.",
+    capabilityLabels: ["Approved draft review", "Mock send testing"],
+  },
+  calendar: {
+    name: "Calendar",
+    purpose: "Optional calendar sync. Meetings remain tracked manually when disconnected.",
+    capabilityLabels: ["Manual meeting tracking"],
+  },
+};
+
+function friendlyStatus(status: string): { label: string; tone: "success" | "warning" | "danger" | "outline" } {
+  switch (status) {
+    case "connected":
+    case "verified":
+      return { label: "Connected", tone: "success" };
+    case "configured":
+      return { label: "Configured", tone: "warning" };
+    case "blocked":
+    case "permission_required":
+      return { label: "Permission Required", tone: "warning" };
+    case "error":
+      return { label: "Error", tone: "danger" };
+    default:
+      return { label: "Not Connected", tone: "outline" };
+  }
+}
+
+function friendlySummary(item: IntegrationItem): string {
+  if (item.provider === "clay" && item.status === "configured") {
+    return "Clay is configured. A test record is required to verify data delivery. Use CSV export as a safe alternative without pushing live records.";
+  }
+  if (item.provider === "apollo" && (item.status === "connected" || item.status === "verified")) {
+    return "Connected. Credit-consuming enrichment and email reveals never run automatically.";
+  }
+  if (item.provider === "apollo" && item.status === "blocked") {
+    return "Your Apollo plan or key limits API access. Available credits remain protected.";
+  }
+  if (item.status === "not_configured") {
+    if (item.provider === "email") return "Not connected. Draft approval and manual tracking remain fully available.";
+    if (item.provider === "calendar") return "Not connected. Meetings are tracked manually inside RamAIn.";
+    return "This integration is not connected. Core CRM workflows continue working without it.";
+  }
+  if (item.status === "error") {
+    return "Connection check returned an issue. Open diagnostics below for details.";
+  }
+  return "Ready.";
+}
+
 export default function IntegrationsPage() {
   const qc = useQueryClient();
-  const [testBanner, setTestBanner] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
   const [clayWebhookUrl, setClayWebhookUrl] = useState("");
   const [n8nWebhookUrl, setN8nWebhookUrl] = useState("");
   const [apolloLimit, setApolloLimit] = useState("50");
-  const [selectedCompanyId, setSelectedCompanyId] = useState("");
 
-  const { data: integrations } = useQuery({
+  const { data: integrations, isLoading } = useQuery({
     queryKey: ["integrations"],
     queryFn: () => apiFetch<IntegrationItem[]>("/integrations"),
-  });
-
-  const { data: companies } = useQuery({
-    queryKey: ["companies-integrations"],
-    queryFn: () => apiFetch<PaginatedResponse<Company>>("/companies?page_size=100"),
   });
 
   const { data: logs } = useQuery({
@@ -58,14 +129,26 @@ export default function IntegrationsPage() {
 
   const testMutation = useMutation({
     mutationFn: (provider: string) =>
-      apiFetch<{ ok: boolean; message: string }>(`/integrations/${provider}/test`, { method: "POST" }),
-    onSuccess: (res) => {
-      setErrorBanner(res.ok ? null : res.message);
-      setTestBanner(res.ok ? res.message : null);
+      apiFetch<{ ok: boolean; status: string; message: string }>(`/integrations/${provider}/test`, { method: "POST" }),
+    onSuccess: (res, provider) => {
+      const label = PROVIDER_META[provider]?.name || provider;
+      if (res.ok) {
+        setErrorBanner(null);
+        setNotice(`${label} is connected.`);
+      } else if (res.status === "configured") {
+        setErrorBanner(null);
+        setNotice(res.message);
+      } else if (res.status === "not_configured") {
+        setErrorBanner(null);
+        setNotice(`${label} is not connected.`);
+      } else {
+        setNotice(null);
+        setErrorBanner(`${label}: ${res.message}`);
+      }
       qc.invalidateQueries({ queryKey: ["integrations"] });
       qc.invalidateQueries({ queryKey: ["integration-logs"] });
     },
-    onError: (e: Error) => setErrorBanner(e.message),
+    onError: () => setErrorBanner("Unable to check integration status right now."),
   });
 
   const updateMutation = useMutation({
@@ -78,260 +161,270 @@ export default function IntegrationsPage() {
     }) => apiFetch(`/integrations/${provider}`, { method: "PATCH", body: JSON.stringify(body) }),
     onSuccess: () => {
       setErrorBanner(null);
-      setTestBanner("Integration settings saved.");
+      setNotice("Integration settings saved.");
       qc.invalidateQueries({ queryKey: ["integrations"] });
     },
-    onError: (e: Error) => setErrorBanner(e.message),
+    onError: () => setErrorBanner("Could not save integration settings."),
   });
 
-  const hubspotSync = useMutation({
-    mutationFn: () =>
-      apiFetch<{ message: string; hubspot_company_id?: string; contacts_synced: number; deals_synced: number }>(
-        "/integrations/hubspot/sync",
-        {
-          method: "POST",
-          body: JSON.stringify({ company_id: selectedCompanyId, sync_contacts: true, sync_deal: true }),
-        }
-      ),
-    onSuccess: (res) => {
-      setErrorBanner(null);
-      setTestBanner(`${res.message} (Company ID: ${res.hubspot_company_id}, contacts: ${res.contacts_synced}, deals: ${res.deals_synced})`);
-      qc.invalidateQueries({ queryKey: ["integration-logs"] });
-    },
-    onError: (e: Error) => setErrorBanner(e.message),
-  });
-
-  const clayPush = useMutation({
-    mutationFn: () =>
-      apiFetch<{ sent_count: number }>("/integrations/clay/push", {
-        method: "POST",
-        body: JSON.stringify({ company_ids: [selectedCompanyId] }),
-      }),
-    onSuccess: (res) => {
-      setErrorBanner(null);
-      setTestBanner(`Pushed ${res.sent_count} prospect(s) to Clay Monitor Webhook.`);
-      qc.invalidateQueries({ queryKey: ["integration-logs"] });
-    },
-    onError: (e: Error) => setErrorBanner(e.message),
+  const ordered = (integrations || []).slice().sort((a, b) => {
+    const order = ["apollo", "clay", "hubspot", "n8n", "posthog", "email", "calendar"];
+    return order.indexOf(a.provider) - order.indexOf(b.provider);
   });
 
   return (
     <AppShell
-      title="Integrations & Credit Governance"
-      subtitle="Configure Apollo, Clay, HubSpot, n8n, and PostHog with strict credit and webhook safety"
+      title="Integrations"
+      subtitle="Manage optional connections and monitor sync status"
       actions={
         <Button
           size="sm"
           variant="outline"
-          onClick={() => downloadCsv("/integrations/clay/export-csv?min_score=50", "ramain_clay_enrichment_export.csv")}
+          onClick={() => downloadCsv("/integrations/clay/export-csv?min_score=0", "ramain_clay_enrichment_export.csv")}
         >
-          <Download className="h-3.5 w-3.5" />
-          Export Qualified Leads for Clay (CSV)
+          <Download className="h-4 w-4" />
+          Export Clay CSV
         </Button>
       }
     >
-      <div className="space-y-6">
-        {testBanner && (
-          <div className="rounded-md border border-emerald-200 bg-emerald-50 px-4 py-2.5 text-xs text-emerald-800">
-            {testBanner}
+      <div className="space-y-8">
+        {notice && <Banner tone="info" message={notice} onDismiss={() => setNotice(null)} />}
+        {errorBanner && <Banner tone="error" message={errorBanner} onDismiss={() => setErrorBanner(null)} />}
+
+        <Banner
+          tone="info"
+          message="All core CRM features work without external integrations. Optional connections never send prospect records or consume paid credits automatically."
+        />
+
+        {isLoading ? (
+          <p className="text-sm text-muted-foreground">Loading integrations...</p>
+        ) : (
+          <div className="grid gap-6 md:grid-cols-2 xl:grid-cols-3">
+            {ordered.map((item) => {
+              const meta = PROVIDER_META[item.provider] || {
+                name: item.provider,
+                purpose: "Connected workspace integration.",
+                capabilityLabels: item.capabilities,
+              };
+              const st = friendlyStatus(item.status);
+              return (
+                <Card key={item.id} className="flex flex-col">
+                  <CardHeader>
+                    <div className="flex items-start justify-between gap-4">
+                      <div className="space-y-1">
+                        <CardTitle>{meta.name}</CardTitle>
+                        <CardDescription>{meta.purpose}</CardDescription>
+                      </div>
+                      <Badge tone={st.tone}>{st.label}</Badge>
+                    </div>
+                  </CardHeader>
+                  <CardContent className="flex flex-1 flex-col justify-between gap-5">
+                    <div className="space-y-4">
+                      <p className="text-sm leading-relaxed text-foreground">{friendlySummary(item)}</p>
+
+                      <div className="flex flex-wrap gap-2">
+                        {meta.capabilityLabels.map((cap) => (
+                          <Badge key={cap} tone="outline">
+                            {cap}
+                          </Badge>
+                        ))}
+                      </div>
+
+                      {item.provider === "apollo" && (
+                        <div className="space-y-3 rounded-md border border-border bg-muted/30 p-4">
+                          <div className="flex items-center justify-between text-sm">
+                            <span className="text-muted-foreground">Credits used today</span>
+                            <span className="font-semibold text-foreground">
+                              {item.credits_used_today} / {item.daily_credit_limit ?? "No cap"}
+                            </span>
+                          </div>
+                          <div className="flex items-center gap-2.5">
+                            <Input
+                              type="number"
+                              min={0}
+                              className="w-32"
+                              aria-label="Apollo daily credit limit"
+                              value={apolloLimit}
+                              onChange={(e) => setApolloLimit(e.target.value)}
+                            />
+                            <Button
+                              size="sm"
+                              variant="outline"
+                              onClick={() =>
+                                updateMutation.mutate({
+                                  provider: "apollo",
+                                  body: { daily_credit_limit: Number(apolloLimit) },
+                                })
+                              }
+                            >
+                              Save Cap
+                            </Button>
+                          </div>
+                        </div>
+                      )}
+
+                      {item.provider === "clay" && (
+                        <div className="space-y-3 rounded-md border border-border bg-muted/30 p-4">
+                          <label htmlFor="clay-url" className="block text-sm font-medium text-foreground">
+                            Webhook URL (optional)
+                          </label>
+                          <div className="flex flex-wrap gap-2.5">
+                            <Input
+                              id="clay-url"
+                              className="flex-1 min-w-[200px]"
+                              placeholder="https://api.clay.com/..."
+                              value={clayWebhookUrl}
+                              onChange={(e) => setClayWebhookUrl(e.target.value)}
+                            />
+                            <Button
+                              size="sm"
+                              variant="outline"
+                              onClick={() =>
+                                updateMutation.mutate({
+                                  provider: "clay",
+                                  body: { is_enabled: true, config: { webhook_url: clayWebhookUrl } },
+                                })
+                              }
+                            >
+                              Save
+                            </Button>
+                          </div>
+                          <p className="text-[13px] text-muted-foreground">
+                            Prefer CSV export/import to avoid sending live rows automatically.
+                          </p>
+                        </div>
+                      )}
+
+                      {item.provider === "n8n" && (
+                        <div className="space-y-3 rounded-md border border-border bg-muted/30 p-4">
+                          <label htmlFor="n8n-url" className="block text-sm font-medium text-foreground">
+                            Webhook base URL (optional)
+                          </label>
+                          <div className="flex flex-wrap gap-2.5">
+                            <Input
+                              id="n8n-url"
+                              className="flex-1 min-w-[200px]"
+                              placeholder="http://localhost:5678/webhook"
+                              value={n8nWebhookUrl}
+                              onChange={(e) => setN8nWebhookUrl(e.target.value)}
+                            />
+                            <Button
+                              size="sm"
+                              variant="outline"
+                              onClick={() =>
+                                updateMutation.mutate({
+                                  provider: "n8n",
+                                  body: { is_enabled: true, config: { webhook_base_url: n8nWebhookUrl } },
+                                })
+                              }
+                            >
+                              Save
+                            </Button>
+                          </div>
+                        </div>
+                      )}
+
+                      {item.last_error && (
+                        <details className="rounded-md border border-border bg-muted/20 px-4 py-2.5 text-[13px]">
+                          <summary className="cursor-pointer font-medium text-muted-foreground hover:text-foreground">
+                            Diagnostic details
+                          </summary>
+                          <p className="mt-2 leading-relaxed text-muted-foreground">{item.last_error}</p>
+                        </details>
+                      )}
+                    </div>
+
+                    <div className="flex flex-wrap items-center justify-between gap-3 border-t border-border pt-4">
+                      <span className="text-[13px] text-muted-foreground">
+                        Last sync: {item.last_sync_at ? new Date(item.last_sync_at).toLocaleString() : "Never"}
+                      </span>
+                      <div className="flex gap-2">
+                        {item.provider === "clay" && (
+                          <Button
+                            size="sm"
+                            variant="outline"
+                            onClick={() =>
+                              downloadCsv("/integrations/clay/export-csv?min_score=0", "ramain_clay_enrichment_export.csv")
+                            }
+                          >
+                            Export CSV
+                          </Button>
+                        )}
+                        {["apollo", "clay", "hubspot", "n8n", "posthog"].includes(item.provider) && (
+                          <Button
+                            size="sm"
+                            variant="secondary"
+                            disabled={testMutation.isPending}
+                            onClick={() => testMutation.mutate(item.provider)}
+                          >
+                            <RefreshCw className="h-3.5 w-3.5" />
+                            Check Status
+                          </Button>
+                        )}
+                      </div>
+                    </div>
+                  </CardContent>
+                </Card>
+              );
+            })}
           </div>
         )}
-        {errorBanner && (
-          <div className="rounded-md border border-rose-200 bg-rose-50 px-4 py-2.5 text-xs text-rose-700">
-            {errorBanner}
-          </div>
-        )}
 
-        <div className="grid gap-4 md:grid-cols-2 lg:grid-cols-3">
-          {integrations?.map((item) => (
-            <Card key={item.id}>
-              <CardHeader>
-                <div className="flex items-center justify-between">
-                  <CardTitle className="flex items-center gap-2 capitalize">
-                    <Plug className="h-4 w-4 text-primary" />
-                    {item.provider}
-                  </CardTitle>
-                  <Badge
-                    tone={
-                      item.status === "verified" || item.status === "connected"
-                        ? "success"
-                        : item.status === "configured"
-                          ? "warning"
-                          : item.status === "error" || item.status === "blocked"
-                            ? "danger"
-                            : "outline"
-                    }
-                  >
-                    {item.status === "verified" || item.status === "connected" ? (
-                      <span className="flex items-center gap-1 capitalize">
-                        <CheckCircle2 className="h-3 w-3" /> {item.status}
-                      </span>
-                    ) : (
-                      <span className="flex items-center gap-1">
-                        <XCircle className="h-3 w-3" /> {item.status.replace("_", " ")}
-                      </span>
-                    )}
-                  </Badge>
-                </div>
-                <CardDescription>Capabilities: {item.capabilities.join(", ")}</CardDescription>
-              </CardHeader>
-              <CardContent className="space-y-3 text-xs">
-                {item.provider === "apollo" && (
-                  <div className="space-y-2 rounded-md border border-border p-2.5">
-                    <div className="flex justify-between">
-                      <span>Credits used today</span>
-                      <span className="font-semibold">
-                        {item.credits_used_today} / {item.daily_credit_limit ?? "∞"}
-                      </span>
-                    </div>
-                    <div className="flex gap-2">
-                      <Input type="number" value={apolloLimit} onChange={(e) => setApolloLimit(e.target.value)} />
-                      <Button
-                        size="sm"
-                        variant="outline"
-                        onClick={() =>
-                          updateMutation.mutate({ provider: "apollo", body: { daily_credit_limit: Number(apolloLimit) } })
-                        }
-                      >
-                        Set Cap
-                      </Button>
-                    </div>
-                  </div>
-                )}
-
-                {item.provider === "clay" && (
-                  <div className="space-y-2">
-                    <Input
-                      placeholder="Clay Monitor Webhook URL"
-                      value={clayWebhookUrl}
-                      onChange={(e) => setClayWebhookUrl(e.target.value)}
-                    />
-                    <Button
-                      size="sm"
-                      variant="outline"
-                      onClick={() =>
-                        updateMutation.mutate({
-                          provider: "clay",
-                          body: { is_enabled: true, config: { webhook_url: clayWebhookUrl } },
-                        })
-                      }
-                    >
-                      Save Webhook URL
-                    </Button>
-                  </div>
-                )}
-
-                {item.provider === "n8n" && (
-                  <div className="space-y-2">
-                    <Input
-                      placeholder="http://localhost:5678/webhook"
-                      value={n8nWebhookUrl}
-                      onChange={(e) => setN8nWebhookUrl(e.target.value)}
-                    />
-                    <Button
-                      size="sm"
-                      variant="outline"
-                      onClick={() =>
-                        updateMutation.mutate({
-                          provider: "n8n",
-                          body: { is_enabled: true, config: { webhook_base_url: n8nWebhookUrl } },
-                        })
-                      }
-                    >
-                      Save n8n Base URL
-                    </Button>
-                  </div>
-                )}
-
-                {item.last_error && (
-                  <p className="rounded bg-rose-50 p-2 text-[11px] text-rose-700">{item.last_error}</p>
-                )}
-
-                <div className="flex items-center justify-between pt-1">
-                  <span className="text-[11px] text-muted-foreground">
-                    Last sync: {item.last_sync_at ? new Date(item.last_sync_at).toLocaleString() : "Never"}
-                  </span>
-                  <Button size="sm" variant="secondary" onClick={() => testMutation.mutate(item.provider)}>
-                    <RefreshCw className="h-3 w-3" />
-                    Test
-                  </Button>
-                </div>
-              </CardContent>
-            </Card>
-          ))}
-        </div>
-
-        {/* Manual Sync / Push Actions */}
+        {/* Recent Sync Activity */}
         <Card>
           <CardHeader>
-            <CardTitle>Manual CRM Sync & Enrichment Push</CardTitle>
-            <CardDescription>Trigger selective HubSpot sync or Clay Monitor Webhook push for a single prospect</CardDescription>
+            <CardTitle>Recent Activity</CardTitle>
+            <CardDescription>Latest connection checks and sync events across workspace integrations.</CardDescription>
           </CardHeader>
-          <CardContent className="flex flex-wrap items-center gap-3">
-            <Select className="w-72" value={selectedCompanyId} onChange={(e) => setSelectedCompanyId(e.target.value)}>
-              <option value="">Select company...</option>
-              {companies?.items.map((c) => (
-                <option key={c.id} value={c.id}>
-                  {c.name} ({c.domain})
-                </option>
-              ))}
-            </Select>
-            <Button
-              size="sm"
-              disabled={!selectedCompanyId || hubspotSync.isPending}
-              onClick={() => hubspotSync.mutate()}
-            >
-              <Send className="h-3.5 w-3.5" />
-              Sync to HubSpot CRM
-            </Button>
-            <Button
-              size="sm"
-              variant="outline"
-              disabled={!selectedCompanyId || clayPush.isPending}
-              onClick={() => clayPush.mutate()}
-            >
-              Push to Clay Webhook
-            </Button>
-          </CardContent>
-        </Card>
-
-        <Card>
-          <CardHeader>
-            <CardTitle>Recent Sync & Usage Logs</CardTitle>
-          </CardHeader>
-          <CardContent>
-            {!logs || logs.length === 0 ? (
-              <p className="text-xs text-muted-foreground">No integration sync activity recorded yet.</p>
-            ) : (
-              <div className="overflow-x-auto">
-                <table className="w-full text-left text-xs">
-                  <thead className="border-b border-border text-muted-foreground">
+          <CardContent className="p-0">
+            <div className="overflow-x-auto">
+              <table className="w-full text-left">
+                <thead className="border-b border-border bg-muted/40">
+                  <tr>
+                    <th className="px-6 py-3.5">Integration</th>
+                    <th className="px-4 py-3.5">Operation</th>
+                    <th className="px-4 py-3.5">Status</th>
+                    <th className="px-4 py-3.5">Records</th>
+                    <th className="px-4 py-3.5">Credits</th>
+                    <th className="px-6 py-3.5 text-right">Time</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-border">
+                  {!logs || logs.length === 0 ? (
                     <tr>
-                      <th className="py-2 pr-4 font-medium">Provider</th>
-                      <th className="py-2 pr-4 font-medium">Operation</th>
-                      <th className="py-2 pr-4 font-medium">Status</th>
-                      <th className="py-2 pr-4 font-medium">Records</th>
-                      <th className="py-2 pr-4 font-medium">Credits</th>
-                      <th className="py-2 font-medium">Message</th>
+                      <td colSpan={6} className="px-6 py-6 text-center text-muted-foreground">
+                        No integration activity recorded yet.
+                      </td>
                     </tr>
-                  </thead>
-                  <tbody className="divide-y divide-border/70">
-                    {logs.map((l) => (
-                      <tr key={l.id}>
-                        <td className="py-2 pr-4 font-medium capitalize">{l.provider}</td>
-                        <td className="py-2 pr-4">{l.operation}</td>
-                        <td className="py-2 pr-4">
-                          <Badge tone={l.status === "success" ? "success" : "danger"}>{l.status}</Badge>
+                  ) : (
+                    logs.slice(0, 15).map((log) => (
+                      <tr key={log.id} className="hover:bg-muted/30">
+                        <td className="px-6 py-3.5 font-medium capitalize text-foreground">{log.provider}</td>
+                        <td className="px-4 py-3.5 text-muted-foreground">{log.operation.replace(/_/g, " ")}</td>
+                        <td className="px-4 py-3.5">
+                          <Badge
+                            tone={
+                              log.status === "success"
+                                ? "success"
+                                : log.status === "configured"
+                                  ? "warning"
+                                  : "outline"
+                            }
+                          >
+                            <span className="capitalize">{log.status}</span>
+                          </Badge>
                         </td>
-                        <td className="py-2 pr-4">{l.records_processed}</td>
-                        <td className="py-2 pr-4">{l.credits_consumed}</td>
-                        <td className="py-2 text-muted-foreground">{l.error_message || "OK"}</td>
+                        <td className="px-4 py-3.5 text-muted-foreground">{log.records_processed}</td>
+                        <td className="px-4 py-3.5 text-muted-foreground">{log.credits_consumed}</td>
+                        <td className="px-6 py-3.5 text-right text-muted-foreground">
+                          {new Date(log.created_at).toLocaleString()}
+                        </td>
                       </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            )}
+                    ))
+                  )}
+                </tbody>
+              </table>
+            </div>
           </CardContent>
         </Card>
       </div>

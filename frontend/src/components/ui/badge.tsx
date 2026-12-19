@@ -4,12 +4,12 @@ import { cn } from "@/lib/utils";
 type BadgeTone = "default" | "success" | "warning" | "danger" | "info" | "outline";
 
 const TONES: Record<BadgeTone, string> = {
-  default: "bg-secondary text-secondary-foreground",
-  success: "bg-emerald-50 text-emerald-700 border-emerald-200",
-  warning: "bg-amber-50 text-amber-700 border-amber-200",
-  danger: "bg-rose-50 text-rose-700 border-rose-200",
-  info: "bg-indigo-50 text-indigo-700 border-indigo-200",
-  outline: "border-border text-muted-foreground bg-transparent",
+  default: "bg-secondary text-secondary-foreground border-transparent",
+  success: "bg-emerald-50 text-emerald-800 border-emerald-200/80",
+  warning: "bg-amber-50 text-amber-800 border-amber-200/80",
+  danger: "bg-rose-50 text-rose-800 border-rose-200/80",
+  info: "bg-indigo-50 text-indigo-800 border-indigo-200/80",
+  outline: "border-border text-muted-foreground bg-card",
 };
 
 export function Badge({
@@ -20,7 +20,7 @@ export function Badge({
   return (
     <span
       className={cn(
-        "inline-flex items-center rounded-md border border-transparent px-2 py-0.5 text-xs font-medium",
+        "inline-flex items-center whitespace-nowrap rounded-md border px-2.5 py-0.5 text-[13px] font-medium leading-snug",
         TONES[tone],
         className
       )}

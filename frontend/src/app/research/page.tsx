@@ -8,6 +8,7 @@ import { apiFetch, downloadCsv } from "@/lib/api";
 import type { ResearchJob } from "@/lib/types";
 import { AppShell } from "@/components/layout/app-shell";
 import { Badge } from "@/components/ui/badge";
+import { Banner } from "@/components/ui/banner";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { EmptyState } from "@/components/ui/empty-state";
@@ -123,11 +124,11 @@ export default function ResearchIndexPage() {
     onSuccess: (job) => {
       setErrBanner(null);
       setBanner(
-        `Research ${job.status}: crawled ${job.pages_crawled} page(s), ${job.evidence_found} evidence item(s), ${job.signals_found} workflow/signal mapping(s).`
+        `Research ${job.status}: crawled ${job.pages_crawled} page(s), found ${job.evidence_found} evidence item(s).`
       );
       invalidateAll();
     },
-    onError: (e: Error) => setErrBanner(e.message),
+    onError: () => setErrBanner("Research could not be completed for this company."),
   });
 
   const batchMutation = useMutation({
@@ -143,13 +144,11 @@ export default function ResearchIndexPage() {
       }),
     onSuccess: (res, mode) => {
       setErrBanner(null);
-      setBanner(
-        `Batch (${mode.replace("_", " ")}): matched ${res.matched_companies}, queued ${res.jobs_queued} durable job(s) (${res.already_active} already active).`
-      );
+      setBanner(`Queued ${res.jobs_queued} research job(s) (${res.already_active} already active).`);
       if (mode === "selected") setSelectedIds([]);
       invalidateAll();
     },
-    onError: (e: Error) => setErrBanner(e.message),
+    onError: () => setErrBanner("Could not queue batch research jobs."),
   });
 
   const cancelJob = useMutation({
@@ -179,147 +178,155 @@ export default function ResearchIndexPage() {
 
   return (
     <AppShell
-      title="Company Research & Workflow Intelligence"
-      subtitle="Investigate discovered companies for verified operational workflows, systems, and RamAIn automation opportunities"
+      title="Company Research"
+      subtitle="Review operational workflows, supporting evidence, and research fit scores"
       actions={
         <div className="flex flex-wrap gap-2">
           <Button size="sm" variant="outline" onClick={handleExport}>
-            <Download className="h-3.5 w-3.5" />
+            <Download className="h-4 w-4" />
             Export CSV
           </Button>
           <Button size="sm" variant="outline" onClick={() => batchMutation.mutate("retry_failed")} disabled={batchMutation.isPending}>
-            <RotateCcw className="h-3.5 w-3.5" />
+            <RotateCcw className="h-4 w-4" />
             Retry Failed
           </Button>
           <Button size="sm" variant="outline" onClick={() => batchMutation.mutate("refresh_outdated")} disabled={batchMutation.isPending}>
-            <RefreshCw className="h-3.5 w-3.5" />
+            <RefreshCw className="h-4 w-4" />
             Refresh Outdated
           </Button>
           <Button size="sm" onClick={() => batchMutation.mutate("all_eligible")} disabled={batchMutation.isPending}>
-            <Play className="h-3.5 w-3.5" />
+            <Play className="h-4 w-4" />
             Research All Eligible
           </Button>
         </div>
       }
     >
-      <div className="space-y-6">
-        {banner && (
-          <div className="rounded-md border border-indigo-200 bg-indigo-50 px-4 py-2.5 text-xs text-indigo-800">{banner}</div>
-        )}
-        {errBanner && (
-          <div className="rounded-md border border-rose-200 bg-rose-50 px-4 py-2.5 text-xs text-rose-700">{errBanner}</div>
-        )}
+      <div className="space-y-8">
+        {banner && <Banner tone="info" message={banner} onDismiss={() => setBanner(null)} />}
+        {errBanner && <Banner tone="error" message={errBanner} onDismiss={() => setErrBanner(null)} />}
 
-        {/* Overview KPI Strip (real DB counts only) */}
-        <div className="grid gap-3 grid-cols-2 md:grid-cols-4 lg:grid-cols-7">
+        {/* Summary KPI Grid */}
+        <div className="grid grid-cols-2 gap-4 lg:grid-cols-4">
           {[
-            ["Total", overview?.total_companies ?? 0],
+            ["Total Companies", overview?.total_companies ?? 0],
             ["Researched", overview?.companies_researched ?? 0],
-            ["In Progress", overview?.research_in_progress ?? 0],
             ["Direct Evidence", overview?.with_direct_evidence ?? 0],
-            ["Indirect Only", overview?.indirect_evidence_only ?? 0],
             ["Insufficient Info", overview?.insufficient_information ?? 0],
-            ["Strong Fit (80+)", overview?.strong_research_fit ?? 0],
           ].map(([label, val]) => (
             <Card key={String(label)}>
-              <CardContent className="p-3">
-                <div className="text-[11px] text-muted-foreground">{label}</div>
-                <div className="mt-1 text-xl font-bold">{val}</div>
+              <CardContent className="p-6">
+                <div className="text-sm font-medium text-muted-foreground">{label}</div>
+                <div className="mt-2.5 text-3xl font-semibold text-foreground">{val}</div>
               </CardContent>
             </Card>
           ))}
         </div>
 
-        <div className="grid gap-4 lg:grid-cols-4">
-          <Card className="lg:col-span-3">
-            <CardHeader>
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div>
-                  <CardTitle>Researched Companies ({companiesPage?.total ?? 0})</CardTitle>
-                  <CardDescription>
-                    Research fit score (25/25/20/15/15) measures operational automation evidence — NOT buying intent.
-                  </CardDescription>
-                </div>
-                {selectedIds.length > 0 && (
-                  <Button size="sm" onClick={() => batchMutation.mutate("selected")} disabled={batchMutation.isPending}>
-                    Research Selected ({selectedIds.length})
-                  </Button>
-                )}
+        {/* Filters */}
+        <Card>
+          <CardContent className="grid gap-4 p-5 sm:grid-cols-2 lg:grid-cols-3">
+            <Input
+              placeholder="Search company name"
+              value={search}
+              onChange={(e) => {
+                setSearch(e.target.value);
+                setPage(1);
+              }}
+            />
+            <Select value={categoryFilter} onChange={(e) => { setCategoryFilter(e.target.value); setPage(1); }}>
+              <option value="">All categories</option>
+              <option value="pc_carrier">P&amp;C Carrier</option>
+              <option value="mga">MGA</option>
+              <option value="tpa">TPA</option>
+              <option value="insurance_brokerage">Insurance Brokerage</option>
+              <option value="claims_management">Claims Management</option>
+            </Select>
+            <Select value={statusFilter} onChange={(e) => { setStatusFilter(e.target.value); setPage(1); }}>
+              <option value="">All statuses</option>
+              <option value="not_researched">Not researched</option>
+              <option value="pending">Pending</option>
+              <option value="queued">Queued</option>
+              <option value="in_progress">In progress</option>
+              <option value="completed">Completed</option>
+              <option value="insufficient_information">Insufficient info</option>
+              <option value="needs_manual_verification">Needs manual verification</option>
+              <option value="failed">Failed</option>
+            </Select>
+            <Select value={fitFilter} onChange={(e) => { setFitFilter(e.target.value); setPage(1); }}>
+              <option value="">All fit tiers</option>
+              <option value="strong_fit">Strong fit (80–100)</option>
+              <option value="potential_fit">Potential fit (60–79)</option>
+              <option value="weak_fit">Weak fit (40–59)</option>
+              <option value="insufficient_evidence">Insufficient (0–39)</option>
+            </Select>
+            <Select value={strengthFilter} onChange={(e) => { setStrengthFilter(e.target.value); setPage(1); }}>
+              <option value="">Any evidence strength</option>
+              <option value="direct">Has direct evidence</option>
+              <option value="indirect">Indirect evidence only</option>
+              <option value="none">No evidence</option>
+            </Select>
+            <Select value={completenessFilter} onChange={(e) => { setCompletenessFilter(e.target.value); setPage(1); }}>
+              <option value="">All records</option>
+              <option value="complete">Complete identity</option>
+              <option value="incomplete">Incomplete identity</option>
+            </Select>
+          </CardContent>
+        </Card>
+
+        {/* Research Table */}
+        <Card>
+          <CardHeader>
+            <div className="flex flex-wrap items-center justify-between gap-4">
+              <div>
+                <CardTitle>Companies ({companiesPage?.total ?? 0})</CardTitle>
+                <CardDescription>
+                  Open any company profile to inspect direct evidence, indirect evidence, and hypotheses.
+                </CardDescription>
               </div>
-              <div className="mt-3 flex flex-wrap gap-2">
-                <Input className="w-44" placeholder="Search company..." value={search} onChange={(e) => { setSearch(e.target.value); setPage(1); }} />
-                <Select className="w-44" value={categoryFilter} onChange={(e) => { setCategoryFilter(e.target.value); setPage(1); }}>
-                  <option value="">All Categories</option>
-                  <option value="pc_carrier">P&amp;C Carrier</option>
-                  <option value="mga">MGA</option>
-                  <option value="tpa">TPA</option>
-                  <option value="insurance_brokerage">Insurance Brokerage</option>
-                  <option value="claims_management">Claims Management</option>
-                </Select>
-                <Select className="w-44" value={statusFilter} onChange={(e) => { setStatusFilter(e.target.value); setPage(1); }}>
-                  <option value="">All Statuses</option>
-                  <option value="not_researched">Not Researched</option>
-                  <option value="pending">Pending</option>
-                  <option value="queued">Queued</option>
-                  <option value="in_progress">In Progress</option>
-                  <option value="completed">Completed</option>
-                  <option value="insufficient_information">Insufficient Info</option>
-                  <option value="needs_manual_verification">Needs Manual Verification</option>
-                  <option value="failed">Failed</option>
-                </Select>
-                <Select className="w-40" value={fitFilter} onChange={(e) => { setFitFilter(e.target.value); setPage(1); }}>
-                  <option value="">All Fit Tiers</option>
-                  <option value="strong_fit">Strong (80–100)</option>
-                  <option value="potential_fit">Potential (60–79)</option>
-                  <option value="weak_fit">Weak (40–59)</option>
-                  <option value="insufficient_evidence">Insufficient (0–39)</option>
-                </Select>
-                <Select className="w-36" value={strengthFilter} onChange={(e) => { setStrengthFilter(e.target.value); setPage(1); }}>
-                  <option value="">Any Evidence</option>
-                  <option value="direct">Has Direct</option>
-                  <option value="indirect">Indirect Only</option>
-                  <option value="none">No Evidence</option>
-                </Select>
-                <Select className="w-36" value={completenessFilter} onChange={(e) => { setCompletenessFilter(e.target.value); setPage(1); }}>
-                  <option value="">All Records</option>
-                  <option value="complete">Complete Identity</option>
-                  <option value="incomplete">Incomplete</option>
-                </Select>
-              </div>
-            </CardHeader>
-            <CardContent>
-              {!companiesPage || companiesPage.items.length === 0 ? (
+              {selectedIds.length > 0 && (
+                <Button size="sm" onClick={() => batchMutation.mutate("selected")} disabled={batchMutation.isPending}>
+                  Research Selected ({selectedIds.length})
+                </Button>
+              )}
+            </div>
+          </CardHeader>
+          <CardContent className="p-0">
+            {!companiesPage || companiesPage.items.length === 0 ? (
+              <div className="p-6">
                 <EmptyState
                   icon={FileSearch}
                   title="No matching companies"
-                  description="Discover US insurance companies in Step 1 first or adjust your filters."
+                  description="Discover companies first or adjust your filters."
                   action={
                     <Link href="/discovery">
-                      <Button size="sm">Go to Discovery</Button>
+                      <Button variant="outline">Discover Companies</Button>
                     </Link>
                   }
                 />
-              ) : (
+              </div>
+            ) : (
+              <>
                 <div className="overflow-x-auto">
-                  <table className="w-full text-left text-xs">
-                    <thead className="border-b border-border text-muted-foreground">
+                  <table className="w-full text-left">
+                    <thead className="border-b border-border bg-muted/40">
                       <tr>
-                        <th className="py-2 pr-2"></th>
-                        <th className="py-2 pr-3 font-medium">Company &amp; Category</th>
-                        <th className="py-2 pr-3 font-medium">Status</th>
-                        <th className="py-2 pr-3 font-medium">Research Score</th>
-                        <th className="py-2 pr-3 font-medium">Evidence</th>
-                        <th className="py-2 pr-3 font-medium">Confidence</th>
-                        <th className="py-2 pr-3 font-medium">Last Researched</th>
-                        <th className="py-2 text-right font-medium">Actions</th>
+                        <th className="w-10 px-4 py-3.5" aria-label="Select" />
+                        <th className="px-4 py-3.5">Company</th>
+                        <th className="px-4 py-3.5">Status</th>
+                        <th className="px-4 py-3.5">Research Score</th>
+                        <th className="px-4 py-3.5">Evidence</th>
+                        <th className="px-4 py-3.5">Confidence</th>
+                        <th className="px-4 py-3.5">Last Researched</th>
+                        <th className="px-6 py-3.5 text-right">Actions</th>
                       </tr>
                     </thead>
-                    <tbody className="divide-y divide-border/70">
+                    <tbody className="divide-y divide-border">
                       {companiesPage.items.map((c) => (
                         <tr key={c.id} className="hover:bg-muted/30">
-                          <td className="py-2.5 pr-2">
+                          <td className="px-4 py-4">
                             <input
                               type="checkbox"
+                              aria-label={`Select ${c.name}`}
                               checked={selectedIds.includes(c.id)}
                               onChange={(e) =>
                                 setSelectedIds((prev) =>
@@ -328,42 +335,47 @@ export default function ResearchIndexPage() {
                               }
                             />
                           </td>
-                          <td className="py-2.5 pr-3">
-                            <Link href={`/companies/${c.id}`} className="font-semibold hover:text-primary">
+                          <td className="px-4 py-4">
+                            <Link href={`/companies/${c.id}`} className="font-medium text-foreground hover:text-primary">
                               {c.name}
                             </Link>
-                            <div className="text-[11px] text-muted-foreground">
-                              {c.insurance_category || "other"} · {c.location || c.domain}
+                            <div className="mt-0.5 text-[13px] text-muted-foreground">
+                              {c.location || c.domain}
                             </div>
                           </td>
-                          <td className="py-2.5 pr-3">
-                            <Badge tone={statusTone(c.research_status)}>{c.research_status.replace(/_/g, " ")}</Badge>
+                          <td className="px-4 py-4">
+                            <Badge tone={statusTone(c.research_status)}>
+                              <span className="capitalize">{c.research_status.replace(/_/g, " ")}</span>
+                            </Badge>
                           </td>
-                          <td className="py-2.5 pr-3">
-                            <div className="flex items-center gap-1.5">
-                              <span className="font-bold">{c.research_score ?? "—"}</span>
+                          <td className="px-4 py-4">
+                            <div className="flex items-center gap-2">
+                              <span className="font-semibold text-foreground">{c.research_score ?? "—"}</span>
                               <Badge tone={fitTone(c.research_fit_tier)}>{fitLabel(c.research_fit_tier)}</Badge>
                             </div>
                           </td>
-                          <td className="py-2.5 pr-3">
-                            <span>{c.direct_evidence_count} direct</span>
-                            <span className="text-muted-foreground"> / {c.indirect_evidence_count} indirect</span>
-                            {c.workflow_count > 0 && (
-                              <div className="text-[10px] text-primary">{c.workflow_count} workflow(s)</div>
-                            )}
+                          <td className="px-4 py-4 text-muted-foreground">
+                            {c.direct_evidence_count} direct · {c.indirect_evidence_count} indirect
                           </td>
-                          <td className="py-2.5 pr-3 capitalize">{c.research_confidence || "—"}</td>
-                          <td className="py-2.5 pr-3 text-[11px] text-muted-foreground">
+                          <td className="px-4 py-4 capitalize text-muted-foreground">{c.research_confidence || "—"}</td>
+                          <td className="px-4 py-4 text-muted-foreground">
                             {c.last_researched_at ? new Date(c.last_researched_at).toLocaleDateString() : "Never"}
                           </td>
-                          <td className="py-2.5 text-right">
-                            <div className="flex justify-end gap-1.5">
-                              <Button size="sm" variant="outline" onClick={() => runResearch.mutate(c.id)} disabled={runResearch.isPending}>
-                                <Play className="h-3 w-3" />
-                                Run
+                          <td className="px-6 py-4 text-right">
+                            <div className="flex justify-end gap-2">
+                              <Button
+                                size="sm"
+                                variant="outline"
+                                onClick={() => runResearch.mutate(c.id)}
+                                disabled={runResearch.isPending}
+                              >
+                                <Play className="h-3.5 w-3.5" />
+                                Research
                               </Button>
                               <Link href={`/companies/${c.id}`}>
-                                <Button size="sm">Profile</Button>
+                                <Button size="sm" variant="secondary">
+                                  View Details
+                                </Button>
                               </Link>
                             </div>
                           </td>
@@ -371,76 +383,88 @@ export default function ResearchIndexPage() {
                       ))}
                     </tbody>
                   </table>
-                  <div className="mt-4 flex items-center justify-between text-xs text-muted-foreground">
-                    <span>
-                      Page {page} of {Math.max(1, Math.ceil((companiesPage.total || 0) / 25))}
-                    </span>
-                    <div className="flex gap-2">
-                      <Button size="sm" variant="outline" disabled={page <= 1} onClick={() => setPage((p) => p - 1)}>
-                        Previous
-                      </Button>
-                      <Button
-                        size="sm"
-                        variant="outline"
-                        disabled={page * 25 >= (companiesPage.total || 0)}
-                        onClick={() => setPage((p) => p + 1)}
-                      >
-                        Next
-                      </Button>
-                    </div>
+                </div>
+                <div className="flex items-center justify-between border-t border-border px-6 py-4 text-sm text-muted-foreground">
+                  <span>
+                    Page {page} of {Math.max(1, Math.ceil((companiesPage.total || 0) / 25))}
+                  </span>
+                  <div className="flex gap-2">
+                    <Button size="sm" variant="outline" disabled={page <= 1} onClick={() => setPage((p) => p - 1)}>
+                      Previous
+                    </Button>
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      disabled={page * 25 >= (companiesPage.total || 0)}
+                      onClick={() => setPage((p) => p + 1)}
+                    >
+                      Next
+                    </Button>
                   </div>
                 </div>
-              )}
-            </CardContent>
-          </Card>
+              </>
+            )}
+          </CardContent>
+        </Card>
 
+        {/* Background Research Jobs */}
+        {jobs && jobs.length > 0 && (
           <Card>
             <CardHeader>
-              <CardTitle>Durable Research Queue</CardTitle>
-              <CardDescription>Persisted DB jobs &amp; retries</CardDescription>
+              <CardTitle>Recent Research Jobs</CardTitle>
+              <CardDescription>Track queued, running, and completed background research jobs.</CardDescription>
             </CardHeader>
-            <CardContent className="space-y-2.5">
-              {!jobs || jobs.length === 0 ? (
-                <p className="text-xs text-muted-foreground">No jobs queued yet.</p>
-              ) : (
-                jobs.slice(0, 12).map((job) => (
-                  <div key={job.id} className="rounded-md border border-border p-2.5 text-xs">
-                    <div className="flex items-center justify-between">
-                      <Link href={`/companies/${job.company_id}`} className="font-medium hover:underline">
-                        {job.company_id.slice(0, 8)}
-                      </Link>
-                      <Badge tone={statusTone(job.status)}>{job.status}</Badge>
-                    </div>
-                    <div className="mt-1 text-[11px] text-muted-foreground">
-                      Pages: {job.pages_crawled} · Ev: {job.evidence_found} · Wf: {job.signals_found}
-                    </div>
-                    {(job.status === "queued" || job.status === "running") && (
-                      <div className="mt-1.5 space-y-1">
-                        <div className="h-1.5 w-full overflow-hidden rounded bg-muted">
-                          <div className="h-full bg-primary" style={{ width: `${Math.min(100, Math.max(0, job.progress_pct ?? 0))}%` }} />
-                        </div>
-                        <div className="flex items-center justify-between text-[10px] text-muted-foreground">
-                          <span>{job.current_step || job.status}</span>
-                          <Button size="sm" variant="ghost" onClick={() => cancelJob.mutate(job.id)}>
-                            Cancel
-                          </Button>
-                        </div>
-                      </div>
-                    )}
-                    {job.error_message && <div className="mt-1 text-[11px] text-rose-600">{job.error_message}</div>}
-                    {(job.status === "failed" || job.status === "cancelled") && (
-                      <div className="mt-1.5">
-                        <Button size="sm" variant="outline" onClick={() => retryJob.mutate(job.id)}>
-                          Retry
-                        </Button>
-                      </div>
-                    )}
-                  </div>
-                ))
-              )}
+            <CardContent className="p-0">
+              <div className="overflow-x-auto">
+                <table className="w-full text-left">
+                  <thead className="border-b border-border bg-muted/40">
+                    <tr>
+                      <th className="px-6 py-3.5">Company</th>
+                      <th className="px-4 py-3.5">Status</th>
+                      <th className="px-4 py-3.5">Pages</th>
+                      <th className="px-4 py-3.5">Evidence</th>
+                      <th className="px-4 py-3.5">Notes</th>
+                      <th className="px-6 py-3.5 text-right">Actions</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-border">
+                    {jobs.slice(0, 10).map((job) => (
+                      <tr key={job.id}>
+                        <td className="px-6 py-3.5">
+                          <Link href={`/companies/${job.company_id}`} className="font-medium text-primary hover:underline">
+                            View company
+                          </Link>
+                        </td>
+                        <td className="px-4 py-3.5">
+                          <Badge tone={statusTone(job.status)}>
+                            <span className="capitalize">{job.status}</span>
+                          </Badge>
+                        </td>
+                        <td className="px-4 py-3.5 text-muted-foreground">{job.pages_crawled}</td>
+                        <td className="px-4 py-3.5 text-muted-foreground">{job.evidence_found}</td>
+                        <td className="max-w-md truncate px-4 py-3.5 text-[13px] text-muted-foreground">
+                          {job.error_message || job.current_step || "—"}
+                        </td>
+                        <td className="px-6 py-3.5 text-right">
+                          {(job.status === "queued" || job.status === "running") && (
+                            <Button size="sm" variant="ghost" onClick={() => cancelJob.mutate(job.id)}>
+                              Cancel
+                            </Button>
+                          )}
+                          {(job.status === "failed" || job.status === "cancelled") && (
+                            <Button size="sm" variant="outline" onClick={() => retryJob.mutate(job.id)}>
+                              Retry
+                            </Button>
+                          )}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
             </CardContent>
           </Card>
-        </div>
+        )}
       </div>
     </AppShell>
   );

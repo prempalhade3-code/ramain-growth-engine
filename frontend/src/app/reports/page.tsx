@@ -14,6 +14,43 @@ interface ReportsSummary {
   industry_performance: Array<{ industry: string; companies: number; qualified: number; meetings: number; won: number }>;
 }
 
+const EXPORTS = [
+  {
+    title: "Companies CSV",
+    description: "All active companies with websites, categories, locations, and discovery sources.",
+    endpoint: "/reports/export/companies.csv",
+    filename: "ramain_companies_report.csv",
+  },
+  {
+    title: "Qualified Leads CSV",
+    description: "Lead pipeline stages, scores, priority levels, and approval statuses.",
+    endpoint: "/reports/export/leads.csv",
+    filename: "ramain_leads_report.csv",
+  },
+  {
+    title: "Acquisition Funnel CSV",
+    description: "Funnel transitions with explicit counts, denominators, and N/A handling.",
+    endpoint: "/analytics/funnel.csv",
+    filename: "ramain_funnel_analytics.csv",
+  },
+  {
+    title: "Outreach CSV",
+    description: "Outreach drafts showing approval status, mock vs actual send status, and reply sentiment.",
+    endpoint: "/reports/export/outreach.csv",
+    filename: "ramain_outreach_report.csv",
+  },
+  {
+    title: "Clay Enrichment CSV",
+    description: "Active companies with research scores, fit tiers, and workflows ready for Clay upload.",
+    endpoint: "/integrations/clay/export-csv?min_score=0",
+    filename: "ramain_clay_enrichment_export.csv",
+  },
+];
+
+function fmtRate(v?: number | null): string {
+  return v === null || v === undefined ? "N/A" : `${v}%`;
+}
+
 export default function ReportsPage() {
   const { data: dashboard } = useQuery({
     queryKey: ["dashboard-reports"],
@@ -27,122 +64,138 @@ export default function ReportsPage() {
 
   return (
     <AppShell
-      title="Acquisition Reports & Exports"
-      subtitle="Measure discovery source quality, industry conversion, and outreach performance"
-      actions={
-        <>
-          <Button
-            size="sm"
-            variant="outline"
-            onClick={() => downloadCsv("/reports/export/companies.csv", "ramain_companies_report.csv")}
-          >
-            <Download className="h-3.5 w-3.5" />
-            Export Companies CSV
-          </Button>
-          <Button
-            size="sm"
-            variant="outline"
-            onClick={() => downloadCsv("/reports/export/leads.csv", "ramain_leads_report.csv")}
-          >
-            <Download className="h-3.5 w-3.5" />
-            Export Leads CSV
-          </Button>
-          <Button
-            size="sm"
-            onClick={() => downloadCsv("/reports/export/outreach.csv", "ramain_outreach_report.csv")}
-          >
-            <Download className="h-3.5 w-3.5" />
-            Export Outreach CSV
-          </Button>
-        </>
-      }
+      title="Reports"
+      subtitle="Export workspace datasets and review source and industry performance"
     >
-      <div className="space-y-6">
-        <div className="grid gap-4 md:grid-cols-4">
-          <Card>
-            <CardContent className="p-4">
-              <div className="text-xs text-muted-foreground">Research → Qualified</div>
-              <div className="mt-1 text-2xl font-bold">{dashboard?.conversion_rates.research_to_qualified_pct ?? 0}%</div>
-            </CardContent>
-          </Card>
-          <Card>
-            <CardContent className="p-4">
-              <div className="text-xs text-muted-foreground">Sent → Reply Rate</div>
-              <div className="mt-1 text-2xl font-bold">{dashboard?.conversion_rates.sent_to_reply_pct ?? 0}%</div>
-            </CardContent>
-          </Card>
-          <Card>
-            <CardContent className="p-4">
-              <div className="text-xs text-muted-foreground">Reply → Meeting</div>
-              <div className="mt-1 text-2xl font-bold">{dashboard?.conversion_rates.reply_to_meeting_pct ?? 0}%</div>
-            </CardContent>
-          </Card>
-          <Card>
-            <CardContent className="p-4">
-              <div className="text-xs text-muted-foreground">Meeting → Won</div>
-              <div className="mt-1 text-2xl font-bold">{dashboard?.conversion_rates.meeting_to_won_pct ?? 0}%</div>
-            </CardContent>
-          </Card>
+      <div className="space-y-8">
+        {/* Conversion Snapshot */}
+        <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
+          {[
+            ["Research to Qualified", fmtRate(dashboard?.conversion_rates.research_to_qualified_pct)],
+            ["Sent to Reply", fmtRate(dashboard?.conversion_rates.sent_to_reply_pct)],
+            ["Reply to Meeting", fmtRate(dashboard?.conversion_rates.reply_to_meeting_pct)],
+            ["Meeting to Won", fmtRate(dashboard?.conversion_rates.meeting_to_won_pct)],
+          ].map(([label, val]) => (
+            <Card key={label}>
+              <CardContent className="p-6">
+                <div className="text-sm font-medium text-muted-foreground">{label}</div>
+                <div className="mt-2.5 text-3xl font-semibold text-foreground">{val}</div>
+              </CardContent>
+            </Card>
+          ))}
         </div>
 
-        <div className="grid gap-4 lg:grid-cols-2">
+        {/* CSV Exports */}
+        <Card>
+          <CardHeader>
+            <CardTitle>CSV Exports</CardTitle>
+            <CardDescription>Download live records from your workspace for reporting or external enrichment.</CardDescription>
+          </CardHeader>
+          <CardContent className="grid gap-4 md:grid-cols-2 lg:grid-cols-3 2xl:grid-cols-5">
+            {EXPORTS.map((exp) => (
+              <div
+                key={exp.filename}
+                className="flex flex-col justify-between gap-4 rounded-lg border border-border bg-card p-5"
+              >
+                <div className="space-y-1.5">
+                  <div className="text-[15px] font-semibold text-foreground">{exp.title}</div>
+                  <p className="text-sm leading-relaxed text-muted-foreground">{exp.description}</p>
+                </div>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  className="w-fit"
+                  onClick={() => downloadCsv(exp.endpoint, exp.filename)}
+                >
+                  <Download className="h-4 w-4" />
+                  Export CSV
+                </Button>
+              </div>
+            ))}
+          </CardContent>
+        </Card>
+
+        {/* Source & Industry Tables */}
+        <div className="grid gap-6 lg:grid-cols-2">
           <Card>
             <CardHeader>
-              <CardTitle>Lead Source Performance</CardTitle>
-              <CardDescription>Quality and average lead score by discovery source</CardDescription>
+              <CardTitle>Source Performance</CardTitle>
+              <CardDescription>Companies and average lead score by discovery source.</CardDescription>
             </CardHeader>
-            <CardContent>
-              <table className="w-full text-left text-xs">
-                <thead className="border-b border-border text-muted-foreground">
-                  <tr>
-                    <th className="py-2 pr-4 font-medium">Source</th>
-                    <th className="py-2 pr-4 font-medium">Companies</th>
-                    <th className="py-2 pr-4 font-medium">Qualified</th>
-                    <th className="py-2 font-medium">Avg Score</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-border/70">
-                  {summary?.source_performance.map((s) => (
-                    <tr key={s.source}>
-                      <td className="py-2 pr-4 font-medium capitalize">{s.source.replace(/_/g, " ")}</td>
-                      <td className="py-2 pr-4">{s.companies}</td>
-                      <td className="py-2 pr-4">{s.qualified}</td>
-                      <td className="py-2">{s.avg_score}</td>
+            <CardContent className="p-0">
+              <div className="overflow-x-auto">
+                <table className="w-full text-left">
+                  <thead className="border-b border-border bg-muted/40">
+                    <tr>
+                      <th className="px-6 py-3.5">Source</th>
+                      <th className="px-4 py-3.5">Companies</th>
+                      <th className="px-4 py-3.5">Qualified</th>
+                      <th className="px-6 py-3.5 text-right">Avg Score</th>
                     </tr>
-                  ))}
-                </tbody>
-              </table>
+                  </thead>
+                  <tbody className="divide-y divide-border">
+                    {(summary?.source_performance || []).length === 0 ? (
+                      <tr>
+                        <td colSpan={4} className="px-6 py-6 text-center text-muted-foreground">
+                          No source data yet.
+                        </td>
+                      </tr>
+                    ) : (
+                      summary?.source_performance.map((s) => (
+                        <tr key={s.source} className="hover:bg-muted/30">
+                          <td className="px-6 py-4 font-medium capitalize text-foreground">
+                            {s.source.replace(/_/g, " ")}
+                          </td>
+                          <td className="px-4 py-4 text-muted-foreground">{s.companies}</td>
+                          <td className="px-4 py-4 text-muted-foreground">{s.qualified}</td>
+                          <td className="px-6 py-4 text-right font-medium text-foreground">{s.avg_score}</td>
+                        </tr>
+                      ))
+                    )}
+                  </tbody>
+                </table>
+              </div>
             </CardContent>
           </Card>
 
           <Card>
             <CardHeader>
               <CardTitle>Industry Performance</CardTitle>
-              <CardDescription>Conversion outcomes segmented by target vertical</CardDescription>
+              <CardDescription>Pipeline outcomes segmented by industry.</CardDescription>
             </CardHeader>
-            <CardContent>
-              <table className="w-full text-left text-xs">
-                <thead className="border-b border-border text-muted-foreground">
-                  <tr>
-                    <th className="py-2 pr-4 font-medium">Industry</th>
-                    <th className="py-2 pr-4 font-medium">Companies</th>
-                    <th className="py-2 pr-4 font-medium">Qualified</th>
-                    <th className="py-2 pr-4 font-medium">Meetings</th>
-                    <th className="py-2 font-medium">Won</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-border/70">
-                  {summary?.industry_performance.map((ind) => (
-                    <tr key={ind.industry}>
-                      <td className="py-2 pr-4 font-medium">{ind.industry}</td>
-                      <td className="py-2 pr-4">{ind.companies}</td>
-                      <td className="py-2 pr-4">{ind.qualified}</td>
-                      <td className="py-2 pr-4">{ind.meetings}</td>
-                      <td className="py-2">{ind.won}</td>
+            <CardContent className="p-0">
+              <div className="overflow-x-auto">
+                <table className="w-full text-left">
+                  <thead className="border-b border-border bg-muted/40">
+                    <tr>
+                      <th className="px-6 py-3.5">Industry</th>
+                      <th className="px-4 py-3.5">Companies</th>
+                      <th className="px-4 py-3.5">Qualified</th>
+                      <th className="px-4 py-3.5">Meetings</th>
+                      <th className="px-6 py-3.5 text-right">Won</th>
                     </tr>
-                  ))}
-                </tbody>
-              </table>
+                  </thead>
+                  <tbody className="divide-y divide-border">
+                    {(summary?.industry_performance || []).length === 0 ? (
+                      <tr>
+                        <td colSpan={5} className="px-6 py-6 text-center text-muted-foreground">
+                          No industry data yet.
+                        </td>
+                      </tr>
+                    ) : (
+                      summary?.industry_performance.map((ind) => (
+                        <tr key={ind.industry} className="hover:bg-muted/30">
+                          <td className="px-6 py-4 font-medium text-foreground">{ind.industry}</td>
+                          <td className="px-4 py-4 text-muted-foreground">{ind.companies}</td>
+                          <td className="px-4 py-4 text-muted-foreground">{ind.qualified}</td>
+                          <td className="px-4 py-4 text-muted-foreground">{ind.meetings}</td>
+                          <td className="px-6 py-4 text-right font-medium text-foreground">{ind.won}</td>
+                        </tr>
+                      ))
+                    )}
+                  </tbody>
+                </table>
+              </div>
             </CardContent>
           </Card>
         </div>

@@ -16,9 +16,9 @@ export const Button = React.forwardRef<HTMLButtonElement, ButtonProps>(
       destructive: "bg-destructive text-destructive-foreground hover:bg-destructive/90",
     };
     const sizes: Record<NonNullable<ButtonProps["size"]>, string> = {
-      sm: "h-8 px-3 text-xs",
-      md: "h-9 px-4 text-sm",
-      lg: "h-10 px-5 text-sm",
+      sm: "h-9 px-3.5 text-sm",
+      md: "h-10 px-4 text-sm",
+      lg: "h-11 px-6 text-[15px]",
     };
     return (
       <button

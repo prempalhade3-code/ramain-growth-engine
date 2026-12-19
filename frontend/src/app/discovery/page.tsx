@@ -3,15 +3,17 @@
 import React, { useState } from "react";
 import Link from "next/link";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { AlertCircle, Compass, Download, ExternalLink, FileUp, Play, Plus, Search } from "lucide-react";
+import { Compass, Download, ExternalLink, FileUp, Play, Plus, Search } from "lucide-react";
 import { apiFetch, downloadCsv } from "@/lib/api";
 import type { Company, PaginatedResponse } from "@/lib/types";
 import { AppShell } from "@/components/layout/app-shell";
 import { Badge } from "@/components/ui/badge";
+import { Banner } from "@/components/ui/banner";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { EmptyState } from "@/components/ui/empty-state";
 import { Input, Select, Textarea } from "@/components/ui/input";
+import { Tabs } from "@/components/ui/tabs";
 
 const INSURANCE_CATEGORIES: Array<[string, string]> = [
   ["pc_carrier", "P&C Insurance Carrier"],
@@ -19,7 +21,7 @@ const INSURANCE_CATEGORIES: Array<[string, string]> = [
   ["tpa", "Third-Party Administrator (TPA)"],
   ["insurance_brokerage", "Insurance Brokerage"],
   ["claims_management", "Claims Management"],
-  ["other", "Other / Non-Target"],
+  ["other", "Other"],
 ];
 
 const CATEGORY_LABEL_MAP: Record<string, string> = Object.fromEntries(INSURANCE_CATEGORIES);
@@ -33,6 +35,20 @@ const INDUSTRIES = [
 ];
 
 type DiscoveryTab = "texas_tdi" | "wikidata" | "sec_edgar" | "url" | "csv" | "manual" | "apollo";
+
+function formatSourceLabel(src: string): string {
+  const map: Record<string, string> = {
+    texas_tdi: "Texas TDI",
+    sec_edgar: "SEC EDGAR",
+    wikidata: "Wikidata",
+    apollo: "Apollo",
+    clay: "Clay",
+    csv_import: "CSV Import",
+    url_import: "URL Import",
+    manual: "Manual",
+  };
+  return map[src] || src.replace(/_/g, " ");
+}
 
 function relevanceTone(rel?: string): "success" | "warning" | "danger" | "outline" {
   if (rel === "relevant") return "success";
@@ -56,19 +72,16 @@ export default function DiscoveryPage() {
   const [feedback, setFeedback] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
-  // Import defaults
   const [urlsText, setUrlsText] = useState("");
   const [importIndustry, setImportIndustry] = useState("Insurance");
   const [importCategory, setImportCategory] = useState("pc_carrier");
   const [importCountry, setImportCountry] = useState("United States");
-  const [autoResearch, setAutoResearch] = useState(false);
+  const [autoResearch] = useState(false);
 
-  // Manual company
   const [manualName, setManualName] = useState("");
   const [manualWebsite, setManualWebsite] = useState("");
   const [manualSize, setManualSize] = useState("51-200");
 
-  // External discovery (Texas TDI / Wikidata / SEC EDGAR / Apollo)
   const [searchKeywords, setSearchKeywords] = useState("");
   const [searchDomain, setSearchDomain] = useState("");
   const [searchEmployeeRange, setSearchEmployeeRange] = useState("");
@@ -119,7 +132,7 @@ export default function DiscoveryPage() {
       description: org.description ? String(org.description) : undefined,
       employee_count: typeof org.employee_count === "number" ? org.employee_count : undefined,
       apollo_org_id: org.apollo_org_id ? String(org.apollo_org_id) : undefined,
-      source_url: org.discovery_source_url ? String(org.discovery_source_url) : (org.filing_url ? String(org.filing_url) : undefined),
+      source_url: org.discovery_source_url ? String(org.discovery_source_url) : org.filing_url ? String(org.filing_url) : undefined,
       discovery_source: src,
     };
   };
@@ -163,7 +176,7 @@ export default function DiscoveryPage() {
       qc.invalidateQueries({ queryKey: ["companies"] });
       qc.invalidateQueries({ queryKey: ["discovery-history"] });
     },
-    onError: (err: Error) => setErrorMsg(err.message),
+    onError: () => setErrorMsg("Unable to process CSV file. Check the required columns and try again."),
   });
 
   const manualCreateMutation = useMutation({
@@ -182,7 +195,7 @@ export default function DiscoveryPage() {
       }),
     onSuccess: (comp) => {
       setErrorMsg(null);
-      setFeedback(`Added ${comp.name} (${comp.domain}).`);
+      setFeedback(`Added ${comp.name}.`);
       setManualName("");
       setManualWebsite("");
       qc.invalidateQueries({ queryKey: ["companies"] });
@@ -194,23 +207,23 @@ export default function DiscoveryPage() {
   const researchMutation = useMutation({
     mutationFn: (companyId: string) => apiFetch(`/research/companies/${companyId}/run`, { method: "POST" }),
     onSuccess: () => {
-      setFeedback("Public website research job queued.");
+      setFeedback("Company research queued.");
       qc.invalidateQueries({ queryKey: ["companies"] });
     },
-    onError: (err: Error) => setErrorMsg(err.message),
+    onError: () => setErrorMsg("Could not queue research for this company."),
   });
 
   const externalImportOne = useMutation({
     mutationFn: ({ org, idx, src }: { org: Record<string, unknown>; idx: number; src: string }) => {
       const payload = buildImportPayload(org, idx, src);
       if (!payload.website && !(payload.external_id && payload.source_url)) {
-        throw new Error("Company lacks both a verified website and a regulatory ID/source URL.");
+        throw new Error("Add a verified website URL or select a record with a regulatory source URL.");
       }
       return apiFetch<Company>("/companies", { method: "POST", body: JSON.stringify(payload) });
     },
     onSuccess: (comp, vars) => {
       setErrorMsg(null);
-      setFeedback(`Imported ${comp.name} from ${vars.src.replace("_", " ").toUpperCase()}.`);
+      setFeedback(`Imported ${comp.name}.`);
       setExternalResults((prev) => prev.map((r, i) => (i === vars.idx ? { ...r, already_imported: true } : r)));
       setSelectedIndexes((prev) => prev.filter((i) => i !== vars.idx));
       qc.invalidateQueries({ queryKey: ["companies"] });
@@ -231,18 +244,13 @@ export default function DiscoveryPage() {
       if (items.length === 0) throw new Error("Select at least one company to import.");
       return apiFetch<{ imported_count: number; duplicate_count: number; error_count: number; errors: string[] }>(
         "/companies/bulk-import",
-        {
-          method: "POST",
-          body: JSON.stringify({ items, trigger_research: autoResearch }),
-        }
+        { method: "POST", body: JSON.stringify({ items, trigger_research: autoResearch }) }
       );
     },
     onSuccess: (res) => {
       setErrorMsg(res.errors.length ? res.errors.join("; ") : null);
-      setFeedback(`Bulk import complete: ${res.imported_count} imported, ${res.duplicate_count} duplicates merged/skipped.`);
-      setExternalResults((prev) =>
-        prev.map((r, i) => (selectedIndexes.includes(i) ? { ...r, already_imported: true } : r))
-      );
+      setFeedback(`Imported ${res.imported_count} companies (${res.duplicate_count} duplicates skipped).`);
+      setExternalResults((prev) => prev.map((r, i) => (selectedIndexes.includes(i) ? { ...r, already_imported: true } : r)));
       setSelectedIndexes([]);
       qc.invalidateQueries({ queryKey: ["companies"] });
       qc.invalidateQueries({ queryKey: ["discovery-history"] });
@@ -253,10 +261,10 @@ export default function DiscoveryPage() {
   const deleteCompanyMutation = useMutation({
     mutationFn: (id: string) => apiFetch(`/companies/${id}`, { method: "DELETE" }),
     onSuccess: () => {
-      setFeedback("Company removed from workspace.");
+      setFeedback("Company removed.");
       qc.invalidateQueries({ queryKey: ["companies"] });
     },
-    onError: (err: Error) => setErrorMsg(err.message),
+    onError: () => setErrorMsg("Could not remove company."),
   });
 
   const externalSearchMutation = useMutation({
@@ -291,7 +299,7 @@ export default function DiscoveryPage() {
       setCustomWebsites({});
       setFeedback(res.message);
     },
-    onError: (err: Error) => setErrorMsg(err.message),
+    onError: (err: Error) => setErrorMsg(err.message || "Search source is currently unavailable."),
   });
 
   const handleExportCsv = () => {
@@ -308,389 +316,388 @@ export default function DiscoveryPage() {
   return (
     <AppShell
       title="Company Discovery"
-      subtitle="Discover real US insurance companies across 5 target categories with source URLs, deduplication, and relevance classification"
+      subtitle="Search public registries, import websites or CSV lists, and review discovered companies"
       actions={
         <Button size="sm" variant="outline" onClick={handleExportCsv}>
-          <Download className="h-3.5 w-3.5" />
+          <Download className="h-4 w-4" />
           Export CSV
         </Button>
       }
     >
-      <div className="space-y-6">
-        {feedback && (
-          <div className="rounded-md border border-emerald-200 bg-emerald-50 px-4 py-2.5 text-xs text-emerald-800">
-            {feedback}
-          </div>
-        )}
-        {errorMsg && (
-          <div className="rounded-md border border-rose-200 bg-rose-50 px-4 py-2.5 text-xs text-rose-700">
-            {errorMsg}
-          </div>
-        )}
+      <div className="space-y-8">
+        {feedback && <Banner tone="success" message={feedback} onDismiss={() => setFeedback(null)} />}
+        {errorMsg && <Banner tone="error" message={errorMsg} onDismiss={() => setErrorMsg(null)} />}
 
-        <div className="grid gap-4 lg:grid-cols-3">
-          <Card className="lg:col-span-2">
-            <CardHeader>
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div>
-                  <CardTitle>Discover &amp; Import US Insurance Companies</CardTitle>
-                  <CardDescription>
-                    Industry relevance is kept separate from buying intent. Duplicate domains, IDs, and legal names merge automatically.
-                  </CardDescription>
-                </div>
-                <div className="flex flex-wrap gap-1">
-                  {(
-                    [
-                      ["texas_tdi", "Texas TDI (Free)"],
-                      ["wikidata", "Wikidata (Free)"],
-                      ["sec_edgar", "SEC EDGAR (Free)"],
-                      ["url", "Batch URLs"],
-                      ["csv", "CSV Upload"],
-                      ["manual", "Single Company"],
-                      ["apollo", "Apollo API"],
-                    ] as const
-                  ).map(([key, label]) => (
-                    <Button
-                      key={key}
-                      variant={activeTab === key ? "primary" : "outline"}
-                      size="sm"
-                      onClick={() => setActiveTab(key)}
-                    >
-                      {label}
-                    </Button>
-                  ))}
-                </div>
-              </div>
-            </CardHeader>
-            <CardContent className="space-y-4">
-              <div className="grid gap-3 sm:grid-cols-3">
-                <div>
-                  <label className="mb-1 block text-xs font-medium">Target Insurance Category</label>
-                  <Select value={importCategory} onChange={(e) => setImportCategory(e.target.value)}>
-                    {INSURANCE_CATEGORIES.filter(([k]) => k !== "other").map(([key, label]) => (
-                      <option key={key} value={key}>
-                        {label}
-                      </option>
-                    ))}
-                  </Select>
-                </div>
-                <div>
-                  <label className="mb-1 block text-xs font-medium">Industry</label>
-                  <Select value={importIndustry} onChange={(e) => setImportIndustry(e.target.value)}>
-                    {INDUSTRIES.map((ind) => (
-                      <option key={ind} value={ind}>
-                        {ind}
-                      </option>
-                    ))}
-                  </Select>
-                </div>
-                <div>
-                  <label className="mb-1 block text-xs font-medium">Target Geography</label>
-                  <Input value={importCountry} onChange={(e) => setImportCountry(e.target.value)} />
-                </div>
-              </div>
-
-              {isExternalTab && (
-                <div className="space-y-3">
-                  <div className="grid gap-3 sm:grid-cols-3">
-                    {(activeTab === "sec_edgar" || activeTab === "apollo") && (
-                      <div className="sm:col-span-2">
-                        <label className="mb-1 block text-xs font-medium">Keywords (optional, comma-separated)</label>
-                        <Input value={searchKeywords} onChange={(e) => setSearchKeywords(e.target.value)} placeholder="casualty, underwriting, claims" />
-                      </div>
-                    )}
-                    {activeTab === "apollo" && (
-                      <div>
-                        <label className="mb-1 block text-xs font-medium">Domain filter</label>
-                        <Input placeholder="example.com" value={searchDomain} onChange={(e) => setSearchDomain(e.target.value)} />
-                      </div>
-                    )}
-                  </div>
-                  <div className="flex flex-wrap items-center gap-3">
-                    {activeTab === "apollo" && (
-                      <Select className="w-40" value={searchEmployeeRange} onChange={(e) => setSearchEmployeeRange(e.target.value)}>
-                        <option value="">Any size</option>
-                        <option value="1,50">1–50</option>
-                        <option value="51,200">51–200</option>
-                        <option value="201,500">201–500</option>
-                        <option value="501,1000">501–1,000</option>
-                        <option value="1001,5000">1,001–5,000</option>
-                        <option value="5001,100000">5,000+</option>
-                      </Select>
-                    )}
-                    {activeTab === "texas_tdi" && (
-                      <label className="flex items-center gap-2 text-xs text-muted-foreground">
-                        <input
-                          type="checkbox"
-                          checked={resolveWebsites}
-                          onChange={(e) => setResolveWebsites(e.target.checked)}
-                        />
-                        Verify official websites via Wikidata (CC0)
-                      </label>
-                    )}
-                    <Button
-                      onClick={() => externalSearchMutation.mutate({ source: activeTab, targetPage: 1 })}
-                      disabled={externalSearchMutation.isPending}
-                    >
-                      <Search className="h-4 w-4" />
-                      {externalSearchMutation.isPending
-                        ? "Discovering..."
-                        : activeTab === "texas_tdi"
-                          ? "Search Texas TDI Registry"
-                          : activeTab === "wikidata"
-                            ? "Search Wikidata Open Data"
-                            : activeTab === "sec_edgar"
-                              ? "Search SEC 10-K Filers"
-                              : "Search Apollo API"}
-                    </Button>
-                    {selectedIndexes.length > 0 && (
-                      <Button
-                        variant="outline"
-                        onClick={() => bulkImportMutation.mutate(searchSource)}
-                        disabled={bulkImportMutation.isPending}
-                      >
-                        Import Selected ({selectedIndexes.length})
-                      </Button>
-                    )}
-                  </div>
-                  {activeTab === "texas_tdi" && (
-                    <p className="text-[11px] text-muted-foreground">
-                      Official Texas Department of Insurance Socrata Open Data API (free, zero API key): P&amp;C policy counts (<code>pa9u-9s9w</code>), active carrier appointments for brokerages (<code>avjc-7u2m</code>), and licensed MGA/Adjuster entities (<code>3yqc-fcdt</code>).
-                    </p>
-                  )}
-                  {activeTab === "wikidata" && (
-                    <p className="text-[11px] text-muted-foreground">
-                      CC0 structured public data (<code>query.wikidata.org</code>) returning US insurance entities with verified official websites (<code>P856</code>), headquarters, and employee counts.
-                    </p>
-                  )}
-                  {activeTab === "sec_edgar" && (
-                    <p className="text-[11px] text-muted-foreground">
-                      Official free US SEC EDGAR 10-K filings API (filtered to US state locations). Regulatory IDs can be imported even if corporate websites are not listed in the filing.
-                    </p>
-                  )}
-                  {externalResults.length > 0 && (
-                    <div className="space-y-2 rounded-md border border-border p-3">
-                      <div className="flex items-center justify-between text-xs">
-                        <span className="font-medium">
-                          {searchSource.replace("_", " ").toUpperCase()} Results ({externalResults.length}
-                          {searchPagination?.total_entries ? ` of ${searchPagination.total_entries}` : ""})
-                        </span>
-                        <div className="flex items-center gap-2">
-                          <Button
-                            size="sm"
-                            variant="outline"
-                            disabled={searchPage <= 1 || externalSearchMutation.isPending}
-                            onClick={() => externalSearchMutation.mutate({ source: searchSource, targetPage: searchPage - 1 })}
-                          >
-                            Prev
-                          </Button>
-                          <span className="text-[11px] text-muted-foreground">Page {searchPage}</span>
-                          <Button
-                            size="sm"
-                            variant="outline"
-                            disabled={
-                              externalSearchMutation.isPending ||
-                              (searchPagination?.total_pages != null && searchPage >= searchPagination.total_pages)
-                            }
-                            onClick={() => externalSearchMutation.mutate({ source: searchSource, targetPage: searchPage + 1 })}
-                          >
-                            Next
-                          </Button>
-                        </div>
-                      </div>
-                      <div className="divide-y divide-border/70">
-                        {externalResults.map((org, idx) => {
-                          const cat = String(org.insurance_category || "");
-                          const rel = String(org.relevance_classification || "needs_review");
-                          const srcUrl = String(org.discovery_source_url || org.filing_url || "");
-                          return (
-                            <div key={idx} className="flex flex-wrap items-center justify-between gap-2 py-2 text-xs">
-                              <div className="flex items-start gap-2">
-                                <input
-                                  type="checkbox"
-                                  className="mt-0.5"
-                                  disabled={Boolean(org.already_imported)}
-                                  checked={selectedIndexes.includes(idx)}
-                                  onChange={(e) =>
-                                    setSelectedIndexes((prev) =>
-                                      e.target.checked ? [...prev, idx] : prev.filter((i) => i !== idx)
-                                    )
-                                  }
-                                />
-                                <div>
-                                  <div className="flex flex-wrap items-center gap-1.5 font-medium">
-                                    <span>{String(org.name)}</span>
-                                    <Badge tone="outline">{CATEGORY_LABEL_MAP[cat] || cat || "Uncategorized"}</Badge>
-                                    <Badge tone={relevanceTone(rel)}>{relevanceLabel(rel)}</Badge>
-                                    {org.already_imported ? <Badge tone="outline">Duplicate</Badge> : null}
-                                  </div>
-                                  <div className="mt-0.5 text-[11px] text-muted-foreground">
-                                    {org.location ? `${String(org.location)} · ` : ""}
-                                    {org.scale_indicator ? `${String(org.scale_indicator)} · ` : ""}
-                                    {org.external_id ? `${String(org.external_id)} · ` : ""}
-                                    {org.website ? (
-                                      <a href={String(org.website)} target="_blank" rel="noreferrer" className="text-primary underline">
-                                        {String(org.website)}
-                                      </a>
-                                    ) : (
-                                      <span className="text-amber-700">Website unverified</span>
-                                    )}
-                                    {srcUrl ? (
-                                      <a href={srcUrl} target="_blank" rel="noreferrer" className="ml-2 text-primary underline">
-                                        Source
-                                      </a>
-                                    ) : null}
-                                  </div>
-                                  {!org.website && !org.already_imported && (
-                                    <Input
-                                      className="mt-1 h-7 w-64 text-[11px]"
-                                      placeholder="Optional verified URL (https://...)"
-                                      value={customWebsites[idx] || ""}
-                                      onChange={(e) =>
-                                        setCustomWebsites((prev) => ({ ...prev, [idx]: e.target.value }))
-                                      }
-                                    />
-                                  )}
-                                </div>
-                              </div>
-                              <Button
-                                size="sm"
-                                variant={org.already_imported ? "secondary" : "outline"}
-                                disabled={Boolean(org.already_imported) || externalImportOne.isPending}
-                                onClick={() => externalImportOne.mutate({ org, idx, src: searchSource })}
-                              >
-                                {org.already_imported ? "Imported" : "Import"}
-                              </Button>
-                            </div>
-                          );
-                        })}
-                      </div>
-                    </div>
-                  )}
-                </div>
-              )}
-
-              {activeTab === "url" && (
-                <div className="space-y-3">
-                  <div>
-                    <label className="mb-1 block text-xs font-medium">Company Website URLs (one per line)</label>
-                    <Textarea
-                      placeholder={"https://acmeinsurance.com\nhttps://pacificmga.com"}
-                      value={urlsText}
-                      onChange={(e) => setUrlsText(e.target.value)}
-                    />
-                  </div>
-                  <Button
-                    onClick={() => batchImportMutation.mutate()}
-                    disabled={!urlsText.trim() || batchImportMutation.isPending}
-                  >
-                    <Plus className="h-4 w-4" />
-                    {batchImportMutation.isPending ? "Importing..." : "Import URLs"}
-                  </Button>
-                </div>
-              )}
-
-              {activeTab === "csv" && (
-                <div className="space-y-3">
-                  <p className="text-xs text-muted-foreground">
-                    Upload a CSV with columns: <code>name</code>, <code>website</code> (or <code>domain</code>),{" "}
-                    <code>insurance_category</code>, <code>country</code>, <code>location</code>, <code>source_url</code>.
-                  </p>
-                  <label className="flex cursor-pointer items-center justify-center gap-2 rounded-md border border-dashed border-border bg-muted/40 p-6 text-xs font-medium hover:bg-muted">
-                    <FileUp className="h-4 w-4" />
-                    <span>{csvUploadMutation.isPending ? "Uploading CSV..." : "Select .csv file to import"}</span>
-                    <input
-                      type="file"
-                      accept=".csv"
-                      className="hidden"
-                      onChange={(e) => {
-                        const file = e.target.files?.[0];
-                        if (file) csvUploadMutation.mutate(file);
-                      }}
-                    />
-                  </label>
-                </div>
-              )}
-
-              {activeTab === "manual" && (
-                <div className="grid gap-3 sm:grid-cols-3">
-                  <div>
-                    <label className="mb-1 block text-xs font-medium">Company Name</label>
-                    <Input placeholder="Acme MGA Group" value={manualName} onChange={(e) => setManualName(e.target.value)} />
-                  </div>
-                  <div>
-                    <label className="mb-1 block text-xs font-medium">Website URL</label>
-                    <Input placeholder="https://acmemga.com" value={manualWebsite} onChange={(e) => setManualWebsite(e.target.value)} />
-                  </div>
-                  <div>
-                    <label className="mb-1 block text-xs font-medium">Company Size</label>
-                    <Select value={manualSize} onChange={(e) => setManualSize(e.target.value)}>
-                      <option value="1-50">1-50</option>
-                      <option value="51-200">51-200</option>
-                      <option value="201-500">201-500</option>
-                      <option value="501-1000">501-1000</option>
-                      <option value="1001+">1001+</option>
-                    </Select>
-                  </div>
-                  <div className="sm:col-span-3">
-                    <Button
-                      onClick={() => manualCreateMutation.mutate()}
-                      disabled={!manualName.trim() || !manualWebsite.trim() || manualCreateMutation.isPending}
-                    >
-                      <Plus className="h-4 w-4" />
-                      Add Company
-                    </Button>
-                  </div>
-                </div>
-              )}
-            </CardContent>
-          </Card>
-
-          <Card>
-            <CardHeader>
-              <CardTitle>Discovery History</CardTitle>
-              <CardDescription>Companies grouped by discovery source</CardDescription>
-            </CardHeader>
-            <CardContent className="space-y-3">
-              {!history || history.length === 0 ? (
-                <p className="text-xs text-muted-foreground">No imports recorded yet.</p>
-              ) : (
-                history.map((item) => (
-                  <div key={item.source} className="flex items-center justify-between rounded-md border border-border px-3 py-2">
-                    <div>
-                      <div className="text-xs font-medium capitalize">{item.source.replace(/_/g, " ")}</div>
-                      <div className="text-[11px] text-muted-foreground">
-                        {item.last_discovered_at ? new Date(item.last_discovered_at).toLocaleDateString() : "—"}
-                      </div>
-                    </div>
-                    <Badge tone="info">{item.count}</Badge>
-                  </div>
-                ))
-              )}
-            </CardContent>
-          </Card>
-        </div>
-
+        {/* Discovery Controls Card */}
         <Card>
           <CardHeader>
-            <div className="flex flex-wrap items-center justify-between gap-3">
+            <CardTitle>Find or Import Companies</CardTitle>
+            <CardDescription>Choose a source, set your criteria, and import selected companies into your workspace.</CardDescription>
+          </CardHeader>
+          <CardContent className="space-y-6">
+            <Tabs
+              value={activeTab}
+              onChange={(val) => setActiveTab(val)}
+              tabs={[
+                { value: "texas_tdi", label: "Texas TDI" },
+                { value: "wikidata", label: "Wikidata" },
+                { value: "sec_edgar", label: "SEC EDGAR" },
+                { value: "apollo", label: "Apollo" },
+                { value: "url", label: "Batch URLs" },
+                { value: "csv", label: "CSV Upload" },
+                { value: "manual", label: "Single Company" },
+              ]}
+            />
+
+            {/* Shared Criteria */}
+            <div className="grid gap-4 sm:grid-cols-3">
+              <div className="space-y-1.5">
+                <label htmlFor="disc-category" className="block text-sm font-medium text-foreground">
+                  Insurance category
+                </label>
+                <Select id="disc-category" value={importCategory} onChange={(e) => setImportCategory(e.target.value)}>
+                  {INSURANCE_CATEGORIES.filter(([k]) => k !== "other").map(([key, label]) => (
+                    <option key={key} value={key}>
+                      {label}
+                    </option>
+                  ))}
+                </Select>
+              </div>
+              <div className="space-y-1.5">
+                <label htmlFor="disc-industry" className="block text-sm font-medium text-foreground">
+                  Industry
+                </label>
+                <Select id="disc-industry" value={importIndustry} onChange={(e) => setImportIndustry(e.target.value)}>
+                  {INDUSTRIES.map((ind) => (
+                    <option key={ind} value={ind}>
+                      {ind}
+                    </option>
+                  ))}
+                </Select>
+              </div>
+              <div className="space-y-1.5">
+                <label htmlFor="disc-country" className="block text-sm font-medium text-foreground">
+                  Geography
+                </label>
+                <Input id="disc-country" value={importCountry} onChange={(e) => setImportCountry(e.target.value)} />
+              </div>
+            </div>
+
+            {isExternalTab && (
+              <div className="space-y-5">
+                {(activeTab === "sec_edgar" || activeTab === "apollo") && (
+                  <div className="grid gap-4 sm:grid-cols-3">
+                    <div className="space-y-1.5 sm:col-span-2">
+                      <label htmlFor="disc-keywords" className="block text-sm font-medium text-foreground">
+                        Keywords (optional)
+                      </label>
+                      <Input
+                        id="disc-keywords"
+                        value={searchKeywords}
+                        onChange={(e) => setSearchKeywords(e.target.value)}
+                        placeholder="e.g. casualty, underwriting, claims"
+                      />
+                    </div>
+                    {activeTab === "apollo" && (
+                      <div className="space-y-1.5">
+                        <label htmlFor="disc-domain" className="block text-sm font-medium text-foreground">
+                          Domain filter (optional)
+                        </label>
+                        <Input
+                          id="disc-domain"
+                          placeholder="example.com"
+                          value={searchDomain}
+                          onChange={(e) => setSearchDomain(e.target.value)}
+                        />
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                <div className="flex flex-wrap items-center gap-4">
+                  {activeTab === "apollo" && (
+                    <Select className="w-44" value={searchEmployeeRange} onChange={(e) => setSearchEmployeeRange(e.target.value)}>
+                      <option value="">Any company size</option>
+                      <option value="1,50">1–50 employees</option>
+                      <option value="51,200">51–200 employees</option>
+                      <option value="201,500">201–500 employees</option>
+                      <option value="501,1000">501–1,000 employees</option>
+                      <option value="1001,5000">1,001–5,000 employees</option>
+                      <option value="5001,100000">5,000+ employees</option>
+                    </Select>
+                  )}
+                  {activeTab === "texas_tdi" && (
+                    <label className="flex items-center gap-2 text-sm text-muted-foreground">
+                      <input
+                        type="checkbox"
+                        checked={resolveWebsites}
+                        onChange={(e) => setResolveWebsites(e.target.checked)}
+                      />
+                      Look up official websites via Wikidata
+                    </label>
+                  )}
+                  <Button
+                    onClick={() => externalSearchMutation.mutate({ source: activeTab, targetPage: 1 })}
+                    disabled={externalSearchMutation.isPending}
+                  >
+                    <Search className="h-4 w-4" />
+                    {externalSearchMutation.isPending ? "Searching..." : "Discover Companies"}
+                  </Button>
+                  {selectedIndexes.length > 0 && (
+                    <Button
+                      variant="outline"
+                      onClick={() => bulkImportMutation.mutate(searchSource)}
+                      disabled={bulkImportMutation.isPending}
+                    >
+                      Import Selected ({selectedIndexes.length})
+                    </Button>
+                  )}
+                </div>
+
+                {activeTab === "apollo" && (
+                  <p className="text-[13px] text-muted-foreground">
+                    Apollo availability depends on your plan permissions. Credit-consuming enrichment never runs during search.
+                  </p>
+                )}
+
+                {externalResults.length > 0 && (
+                  <div className="space-y-4 rounded-lg border border-border bg-muted/20 p-5">
+                    <div className="flex flex-wrap items-center justify-between gap-3">
+                      <span className="text-sm font-semibold text-foreground">
+                        Search results ({externalResults.length}
+                        {searchPagination?.total_entries ? ` of ${searchPagination.total_entries}` : ""})
+                      </span>
+                      <div className="flex items-center gap-2.5 text-sm">
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          disabled={searchPage <= 1 || externalSearchMutation.isPending}
+                          onClick={() => externalSearchMutation.mutate({ source: searchSource, targetPage: searchPage - 1 })}
+                        >
+                          Previous
+                        </Button>
+                        <span className="text-muted-foreground">Page {searchPage}</span>
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          disabled={
+                            externalSearchMutation.isPending ||
+                            (searchPagination?.total_pages != null && searchPage >= searchPagination.total_pages)
+                          }
+                          onClick={() => externalSearchMutation.mutate({ source: searchSource, targetPage: searchPage + 1 })}
+                        >
+                          Next
+                        </Button>
+                      </div>
+                    </div>
+                    <div className="divide-y divide-border rounded-md border border-border bg-card">
+                      {externalResults.map((org, idx) => {
+                        const cat = String(org.insurance_category || "");
+                        const rel = String(org.relevance_classification || "needs_review");
+                        const srcUrl = String(org.discovery_source_url || org.filing_url || "");
+                        return (
+                          <div key={idx} className="flex flex-wrap items-center justify-between gap-4 p-4">
+                            <div className="flex items-start gap-3">
+                              <input
+                                type="checkbox"
+                                className="mt-1"
+                                disabled={Boolean(org.already_imported)}
+                                checked={selectedIndexes.includes(idx)}
+                                onChange={(e) =>
+                                  setSelectedIndexes((prev) =>
+                                    e.target.checked ? [...prev, idx] : prev.filter((i) => i !== idx)
+                                  )
+                                }
+                              />
+                              <div className="space-y-1">
+                                <div className="flex flex-wrap items-center gap-2">
+                                  <span className="text-sm font-semibold text-foreground">{String(org.name)}</span>
+                                  <Badge tone="outline">{CATEGORY_LABEL_MAP[cat] || cat || "Uncategorized"}</Badge>
+                                  <Badge tone={relevanceTone(rel)}>{relevanceLabel(rel)}</Badge>
+                                  {org.already_imported ? <Badge tone="default">Imported</Badge> : null}
+                                </div>
+                                <div className="text-[13px] text-muted-foreground">
+                                  {org.location ? `${String(org.location)} · ` : ""}
+                                  {org.website ? (
+                                    <a href={String(org.website)} target="_blank" rel="noreferrer" className="text-primary hover:underline">
+                                      {String(org.website)}
+                                    </a>
+                                  ) : (
+                                    <span>Website not yet verified</span>
+                                  )}
+                                  {srcUrl && (
+                                    <a href={srcUrl} target="_blank" rel="noreferrer" className="ml-3 text-primary hover:underline">
+                                      Source
+                                    </a>
+                                  )}
+                                </div>
+                                {!org.website && !org.already_imported && (
+                                  <Input
+                                    className="mt-2 h-9 w-72"
+                                    placeholder="Optional verified URL (https://...)"
+                                    value={customWebsites[idx] || ""}
+                                    onChange={(e) =>
+                                      setCustomWebsites((prev) => ({ ...prev, [idx]: e.target.value }))
+                                    }
+                                  />
+                                )}
+                              </div>
+                            </div>
+                            <Button
+                              size="sm"
+                              variant={org.already_imported ? "secondary" : "outline"}
+                              disabled={Boolean(org.already_imported) || externalImportOne.isPending}
+                              onClick={() => externalImportOne.mutate({ org, idx, src: searchSource })}
+                            >
+                              {org.already_imported ? "Imported" : "Import"}
+                            </Button>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
+
+            {activeTab === "url" && (
+              <div className="space-y-4">
+                <div className="space-y-2">
+                  <label htmlFor="batch-urls" className="block text-sm font-medium text-foreground">
+                    Company website URLs (one per line)
+                  </label>
+                  <Textarea
+                    id="batch-urls"
+                    className="min-h-[140px]"
+                    placeholder={"https://company-one.com\nhttps://company-two.com"}
+                    value={urlsText}
+                    onChange={(e) => setUrlsText(e.target.value)}
+                  />
+                </div>
+                <Button
+                  onClick={() => batchImportMutation.mutate()}
+                  disabled={!urlsText.trim() || batchImportMutation.isPending}
+                >
+                  <Plus className="h-4 w-4" />
+                  {batchImportMutation.isPending ? "Importing..." : "Import URLs"}
+                </Button>
+              </div>
+            )}
+
+            {activeTab === "csv" && (
+              <div className="space-y-4">
+                <p className="text-sm text-muted-foreground">
+                  Upload a CSV containing columns such as <code className="text-foreground">name</code>,{" "}
+                  <code className="text-foreground">website</code>,{" "}
+                  <code className="text-foreground">insurance_category</code>, and{" "}
+                  <code className="text-foreground">country</code>.
+                </p>
+                <label className="flex cursor-pointer items-center justify-center gap-2.5 rounded-lg border border-dashed border-border bg-muted/30 p-8 text-sm font-medium text-foreground transition-colors hover:bg-muted/60">
+                  <FileUp className="h-5 w-5 text-muted-foreground" />
+                  <span>{csvUploadMutation.isPending ? "Uploading CSV..." : "Choose CSV file to upload"}</span>
+                  <input
+                    type="file"
+                    accept=".csv"
+                    className="hidden"
+                    onChange={(e) => {
+                      const file = e.target.files?.[0];
+                      if (file) csvUploadMutation.mutate(file);
+                    }}
+                  />
+                </label>
+              </div>
+            )}
+
+            {activeTab === "manual" && (
+              <div className="grid gap-4 sm:grid-cols-3">
+                <div className="space-y-2">
+                  <label htmlFor="manual-name" className="block text-sm font-medium text-foreground">
+                    Company name
+                  </label>
+                  <Input
+                    id="manual-name"
+                    placeholder="Enter company name"
+                    value={manualName}
+                    onChange={(e) => setManualName(e.target.value)}
+                  />
+                </div>
+                <div className="space-y-2">
+                  <label htmlFor="manual-site" className="block text-sm font-medium text-foreground">
+                    Website URL
+                  </label>
+                  <Input
+                    id="manual-site"
+                    placeholder="https://example.com"
+                    value={manualWebsite}
+                    onChange={(e) => setManualWebsite(e.target.value)}
+                  />
+                </div>
+                <div className="space-y-2">
+                  <label htmlFor="manual-size" className="block text-sm font-medium text-foreground">
+                    Company size
+                  </label>
+                  <Select id="manual-size" value={manualSize} onChange={(e) => setManualSize(e.target.value)}>
+                    <option value="1-50">1–50</option>
+                    <option value="51-200">51–200</option>
+                    <option value="201-500">201–500</option>
+                    <option value="501-1000">501–1,000</option>
+                    <option value="1001+">1,001+</option>
+                  </Select>
+                </div>
+                <div className="sm:col-span-3 pt-1">
+                  <Button
+                    onClick={() => manualCreateMutation.mutate()}
+                    disabled={!manualName.trim() || !manualWebsite.trim() || manualCreateMutation.isPending}
+                  >
+                    <Plus className="h-4 w-4" />
+                    Add Company
+                  </Button>
+                </div>
+              </div>
+            )}
+          </CardContent>
+        </Card>
+
+        {/* Source Summary Strip */}
+        {history && history.length > 0 && (
+          <div className="flex flex-wrap gap-3">
+            {history.map((item) => (
+              <div
+                key={item.source}
+                className="flex items-center gap-2.5 rounded-md border border-border bg-card px-4 py-2 text-sm"
+              >
+                <span className="text-muted-foreground">{formatSourceLabel(item.source)}</span>
+                <span className="font-semibold text-foreground">{item.count}</span>
+              </div>
+            ))}
+          </div>
+        )}
+
+        {/* Discovered Companies Table */}
+        <Card>
+          <CardHeader>
+            <div className="space-y-4">
               <div>
                 <CardTitle>Discovered Companies ({companiesPage?.total ?? 0})</CardTitle>
-                <CardDescription>Filter by insurance category, discovery relevance, or incomplete records</CardDescription>
+                <CardDescription>Filter by category, relevance, or incomplete records.</CardDescription>
               </div>
-              <div className="flex flex-wrap items-center gap-2">
+              <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4 lg:items-center">
                 <Input
-                  className="w-48"
-                  placeholder="Search company name..."
+                  placeholder="Search company name"
                   value={search}
-                  onChange={(e) => { setSearch(e.target.value); setPage(1); }}
+                  onChange={(e) => {
+                    setSearch(e.target.value);
+                    setPage(1);
+                  }}
                 />
                 <Select
-                  className="w-52"
                   value={categoryFilter}
-                  onChange={(e) => { setCategoryFilter(e.target.value); setPage(1); }}
+                  onChange={(e) => {
+                    setCategoryFilter(e.target.value);
+                    setPage(1);
+                  }}
                 >
-                  <option value="">All Insurance Categories</option>
+                  <option value="">All categories</option>
                   {INSURANCE_CATEGORIES.map(([key, label]) => (
                     <option key={key} value={key}>
                       {label}
@@ -698,141 +705,132 @@ export default function DiscoveryPage() {
                   ))}
                 </Select>
                 <Select
-                  className="w-40"
                   value={relevanceFilter}
-                  onChange={(e) => { setRelevanceFilter(e.target.value); setPage(1); }}
+                  onChange={(e) => {
+                    setRelevanceFilter(e.target.value);
+                    setPage(1);
+                  }}
                 >
-                  <option value="">All Relevance</option>
+                  <option value="">All relevance</option>
                   <option value="relevant">Relevant</option>
                   <option value="needs_review">Needs Review</option>
                   <option value="not_relevant">Not Relevant</option>
                 </Select>
-                <label className="flex items-center gap-1.5 text-xs text-muted-foreground">
+                <label className="flex items-center gap-2 text-sm text-muted-foreground">
                   <input
                     type="checkbox"
                     checked={incompleteOnly}
-                    onChange={(e) => { setIncompleteOnly(e.target.checked); setPage(1); }}
+                    onChange={(e) => {
+                      setIncompleteOnly(e.target.checked);
+                      setPage(1);
+                    }}
                   />
-                  Incomplete only
+                  Incomplete records only
                 </label>
               </div>
             </div>
           </CardHeader>
-          <CardContent>
+          <CardContent className="p-0">
             {isLoading ? (
-              <p className="text-xs text-muted-foreground">Loading companies...</p>
+              <p className="p-6 text-sm text-muted-foreground">Loading companies...</p>
             ) : !companiesPage || companiesPage.items.length === 0 ? (
-              <EmptyState
-                icon={Compass}
-                title="No companies found"
-                description="Run a free Texas TDI, Wikidata, or SEC EDGAR search above to discover real US insurance companies."
-              />
+              <div className="p-6">
+                <EmptyState
+                  icon={Compass}
+                  title="No companies found"
+                  description="No companies found. Try changing your search criteria."
+                />
+              </div>
             ) : (
-              <div className="overflow-x-auto">
-                <table className="w-full text-left text-xs">
-                  <thead className="border-b border-border text-muted-foreground">
-                    <tr>
-                      <th className="py-2.5 pr-4 font-medium">Company &amp; Website</th>
-                      <th className="py-2.5 pr-4 font-medium">Category</th>
-                      <th className="py-2.5 pr-4 font-medium">US Location</th>
-                      <th className="py-2.5 pr-4 font-medium">Relevance</th>
-                      <th className="py-2.5 pr-4 font-medium">Source &amp; Scale</th>
-                      <th className="py-2.5 text-right font-medium">Actions</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-border/70">
-                    {companiesPage.items.map((comp) => (
-                      <tr key={comp.id} className="hover:bg-muted/30">
-                        <td className="py-2.5 pr-4">
-                          <div className="flex items-center gap-1.5">
+              <>
+                <div className="overflow-x-auto">
+                  <table className="w-full text-left">
+                    <thead className="border-b border-border bg-muted/40">
+                      <tr>
+                        <th className="px-6 py-3.5">Company</th>
+                        <th className="px-4 py-3.5">Website</th>
+                        <th className="px-4 py-3.5">Industry</th>
+                        <th className="px-4 py-3.5">Location</th>
+                        <th className="px-4 py-3.5">Source</th>
+                        <th className="px-4 py-3.5">Status</th>
+                        <th className="px-6 py-3.5 text-right">Actions</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-border">
+                      {companiesPage.items.map((comp) => (
+                        <tr key={comp.id} className="hover:bg-muted/30">
+                          <td className="px-6 py-4">
                             <Link href={`/companies/${comp.id}`} className="font-medium text-foreground hover:text-primary">
                               {comp.name}
                             </Link>
-                            {comp.is_incomplete && (
-                              <span
-                                className="inline-flex items-center gap-0.5 rounded bg-amber-50 px-1.5 py-0.5 text-[10px] text-amber-800"
-                                title={`Missing: ${(comp.missing_fields || []).join(", ")}`}
-                              >
-                                <AlertCircle className="h-2.5 w-2.5" /> Incomplete
-                              </span>
-                            )}
-                          </div>
-                          <div className="flex items-center gap-1 text-[11px] text-muted-foreground">
+                          </td>
+                          <td className="px-4 py-4 text-muted-foreground">
                             {comp.website ? (
-                              <>
-                                <span>{comp.domain}</span>
-                                <a href={comp.website} target="_blank" rel="noreferrer">
-                                  <ExternalLink className="h-3 w-3" />
-                                </a>
-                              </>
-                            ) : (
-                              <span className="text-amber-700">Website unverified ({comp.external_id || "pending"})</span>
-                            )}
-                          </div>
-                        </td>
-                        <td className="py-2.5 pr-4">
-                          <Badge tone="outline">
-                            {CATEGORY_LABEL_MAP[comp.insurance_category || ""] || comp.insurance_category || comp.industry}
-                          </Badge>
-                        </td>
-                        <td className="py-2.5 pr-4">
-                          <div>{comp.location || comp.country}</div>
-                          <div className="text-[10px] text-muted-foreground">{comp.us_presence || "unknown"}</div>
-                        </td>
-                        <td className="py-2.5 pr-4 max-w-[200px]">
-                          <Badge tone={relevanceTone(comp.relevance_classification)}>
-                            {relevanceLabel(comp.relevance_classification)}
-                          </Badge>
-                          {comp.relevance_reason && (
-                            <div className="mt-0.5 line-clamp-2 text-[10px] text-muted-foreground">{comp.relevance_reason}</div>
-                          )}
-                        </td>
-                        <td className="py-2.5 pr-4">
-                          <div className="flex items-center gap-1.5">
-                            <Badge tone="info">{comp.discovery_source.replace(/_/g, " ")}</Badge>
-                            {comp.discovery_source_url && (
-                              <a href={comp.discovery_source_url} target="_blank" rel="noreferrer" className="text-primary underline text-[11px]">
-                                URL
+                              <a
+                                href={comp.website}
+                                target="_blank"
+                                rel="noreferrer"
+                                className="inline-flex items-center gap-1 text-primary hover:underline"
+                              >
+                                {comp.domain}
+                                <ExternalLink className="h-3.5 w-3.5" />
                               </a>
+                            ) : (
+                              <span>Unverified</span>
                             )}
-                          </div>
-                          {comp.scale_indicator && (
-                            <div className="mt-0.5 text-[10px] text-muted-foreground">{comp.scale_indicator}</div>
-                          )}
-                        </td>
-                        <td className="py-2.5 text-right">
-                          <div className="flex justify-end gap-1.5">
-                            {comp.website && (
+                          </td>
+                          <td className="px-4 py-4 text-muted-foreground">
+                            {CATEGORY_LABEL_MAP[comp.insurance_category || ""] || comp.industry}
+                          </td>
+                          <td className="px-4 py-4 text-muted-foreground">{comp.location || comp.country}</td>
+                          <td className="px-4 py-4">
+                            <Badge tone="outline">
+                              <span>{formatSourceLabel(comp.discovery_source)}</span>
+                            </Badge>
+                          </td>
+                          <td className="px-4 py-4">
+                            <Badge tone={relevanceTone(comp.relevance_classification)}>
+                              {relevanceLabel(comp.relevance_classification)}
+                            </Badge>
+                          </td>
+                          <td className="px-6 py-4 text-right">
+                            <div className="flex justify-end gap-2">
+                              {comp.website && (
+                                <Button
+                                  size="sm"
+                                  variant="outline"
+                                  onClick={() => researchMutation.mutate(comp.id)}
+                                  disabled={researchMutation.isPending}
+                                >
+                                  <Play className="h-3.5 w-3.5" />
+                                  Research
+                                </Button>
+                              )}
+                              <Link href={`/companies/${comp.id}`}>
+                                <Button size="sm" variant="secondary">
+                                  View Details
+                                </Button>
+                              </Link>
                               <Button
                                 size="sm"
-                                variant="outline"
-                                onClick={() => researchMutation.mutate(comp.id)}
-                                disabled={researchMutation.isPending}
+                                variant="ghost"
+                                onClick={() => {
+                                  if (window.confirm(`Remove "${comp.name}" from workspace?`)) {
+                                    deleteCompanyMutation.mutate(comp.id);
+                                  }
+                                }}
+                                disabled={deleteCompanyMutation.isPending}
                               >
-                                <Play className="h-3 w-3" />
-                                Research
+                                Remove
                               </Button>
-                            )}
-                            <Link href={`/companies/${comp.id}`}>
-                              <Button size="sm" variant="secondary">
-                                Inspect
-                              </Button>
-                            </Link>
-                            <Button
-                              size="sm"
-                              variant="ghost"
-                              onClick={() => deleteCompanyMutation.mutate(comp.id)}
-                              disabled={deleteCompanyMutation.isPending}
-                            >
-                              Delete
-                            </Button>
-                          </div>
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-                <div className="mt-4 flex items-center justify-between text-xs text-muted-foreground">
+                            </div>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+                <div className="flex items-center justify-between border-t border-border px-6 py-4 text-sm text-muted-foreground">
                   <span>
                     Page {page} of {Math.max(1, Math.ceil((companiesPage.total || 0) / 25))}
                   </span>
@@ -850,7 +848,7 @@ export default function DiscoveryPage() {
                     </Button>
                   </div>
                 </div>
-              </div>
+              </>
             )}
           </CardContent>
         </Card>

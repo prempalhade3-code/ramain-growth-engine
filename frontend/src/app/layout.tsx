@@ -3,9 +3,9 @@ import "./globals.css";
 import { Providers } from "@/components/providers";
 
 export const metadata: Metadata = {
-  title: "RamAIn Growth Engine — B2B Customer Acquisition Platform",
+  title: "RamAIn — B2B Customer Acquisition & CRM",
   description:
-    "Discover high-fit operations teams, uncover repetitive UI workflow signals, qualify leads, and manage RamAIn B2B outreach.",
+    "Discover target companies, review operational research, manage contacts, prepare approved outreach, and track your sales pipeline.",
 };
 
 export default function RootLayout({ children }: { children: React.ReactNode }) {
