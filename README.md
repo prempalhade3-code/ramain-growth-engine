@@ -1,48 +1,108 @@
-# RamAIn Growth Engine
+# ramain
 
-Production-grade B2B Customer Discovery, Operational Problem Intelligence, Lead Qualification, AI-Assisted Outreach, and CRM Pipeline platform built for **RamAIn**.
+b2b customer discovery, company research, prospect qualification, and crm pipeline platform for ramain.
 
-RamAIn provides AI employees that operate computers and existing business software through UI interactions—automating repetitive workflows (insurance portals, underwriting support, supplier invoices/AP, mortgage loan processing, healthcare RCM, and multi-system administrative operations) without replacing legacy systems.
+### tldr
 
----
+ramain helps a growth team discover target companies, research their public operations, collect traceable evidence, score account fit, manage decision-makers, draft outreach for human approval, track replies and meetings, and run a 14-stage sales pipeline from one workspace.
 
-## Core Capabilities
+### what it does
 
-1. **Company Discovery Engine** (`/discovery`): Batch URL import, CSV upload, manual entry, internal search, **SEC EDGAR free US public filings search** (zero API key), and credit-guarded **Apollo company search** (`mixed_companies/search`, 0 credits) with bulk import, pagination, domain normalization, and duplicate prevention.
-2. **Operational Problem Intelligence** (`/research`, `/companies/[id]`): `robots.txt`-respecting public website crawler (`httpx` + `BeautifulSoup`, JSON-LD `Organization`/`Person`/`JobPosting`, ATS board detection, optional **Playwright JS-rendering fallback**) backed by a **durable DB job queue** (stale-job recovery, retries, progress tracking, cancel/retry). Stores **Observed Evidence** (with `page_title` & `verification_status`) strictly separately from **Operational Signal Hypotheses**, **Negative Fit Indicators**, and RamAIn use-case mappings.
-3. **Explainable Lead Scoring** (`/leads`): Configurable 30/20/15/15/10/10 weights, negative-evidence penalties, priority tiers (`high` 75–100, `medium` 50–74, `low` <50, `unqualified`), missing evidence alerts, human overrides, and append-only `lead_scores` audit history.
-4. **Decision-Maker Discovery** (`/contacts`): Workflow-specific title recommendations, `relevance_rationale` explaining why each role maps to detected workflows, public leadership extraction (JSON-LD `Person` + heading/sibling cards + leaf blocks), manual/CSV contact management, verification statuses, 0-credit Apollo `api_search`, and confirmation-guarded `/people/bulk_match` reveal.
-5. **Human-Reviewed Outreach Engine** (`/outreach`): Evidence-cited email, LinkedIn intro, and follow-up drafts with clickable evidence source links and mandatory human approval before manual sending and reply/meeting tracking.
-6. **14-Stage CRM Pipeline** (`/pipeline`): Kanban and Table views across all 14 stages (`discovered` → `won`/`lost`/`disqualified`), deal values, follow-up reminders, and HubSpot synchronization.
-7. **Integrations & Credit Governance** (`/integrations`): Adapter architecture for **Apollo**, **Clay** (webhooks + CSV workflow), **HubSpot CRM v3**, **n8n Community Edition**, and **PostHog** (PII-free analytics) with honest statuses (`not_configured`, `configured`, `connected`, `verified`, `error`, `blocked`).
-8. **Live Analytics & Reports** (`/`, `/reports`, `/settings`): Real database KPIs, Recharts funnels/trends, ICP/scoring configuration, RBAC team management, and CSV exports.
+1. enter or discover a company from public directories (texas tdi, wikidata, sec edgar), apollo search, urls, or csv imports.
+2. run background research to verify the official website, crawl permitted public pages, and query configured external sources.
+3. extract observed facts (`DIRECT` / `INDIRECT`) separately from inferred automation hypotheses (`HYPOTHESIS`).
+4. evaluate account fit, research fit, buying intent, and data completeness independently from contact verification.
+5. manage contacts, generate evidence-grounded outreach drafts with version history, require human approval before sending, log and classify replies, and schedule meetings.
+6. track opportunities across a 14-stage kanban and table pipeline with csv-injection-safe exports.
 
----
+discovery and research status honesty:
+- operational without extra keys: texas tdi, wikidata (multi-variant resolver), sec edgar, manual url/csv import, static website crawling (`httpx` + `beautifulsoup4`), deterministic evidence extraction, scoring, outreach template generation, reply classification, and crm pipeline.
+- optional / requires credentials: apollo search and enrichment (`APOLLO_API_KEY`), clay webhook (`CLAY_WEBHOOK_URL` + `CLAY_WEBHOOK_SECRET`), live web search (`BRAVE_SEARCH_API_KEY` or `GOOGLE_CSE_API_KEY` + `GOOGLE_CSE_CX`), hubspot, n8n, posthog, openai draft polish, live email (`EMAIL_PROVIDER`), and google calendar.
 
-## Quick Start (Local Development — Zero External Keys Required)
+### core capabilities
 
-### 1. Environment Setup
+- multi-source company discovery with domain deduplication and relevance classification.
+- ssrf-safe and `robots.txt`-aware web crawler with optional playwright fallback for js-heavy pages.
+- multi-source discovery layer with url canonicalization, industry-aware query generation, independent-domain coverage, and cross-source verification (`DIRECT`, `CORROBORATED`, `CONFLICTED`, `INDIRECT`, `UNVERIFIED`).
+- separate scoring models for research fit (0-100), account fit (0-100), buying intent (0-100), and lead priority with append-only score history.
+- human-in-the-loop outreach drafts, reply classification (13 deterministic classes), suppression list, and meeting tracking.
+- full-width responsive crm ui with 14 pipeline stages, analytics funnel, and sanitized csv exports.
+
+### tech stack
+
+- frontend: next.js 15 (app router), react 19, typescript, tailwind css, tanstack query, react hook form, zod, recharts, lucide-react
+- backend: python, fastapi, pydantic v2, sqlalchemy 2.x (async), alembic, httpx, beautifulsoup4, lxml, pandas, pyjwt, bcrypt
+- database and infrastructure: postgresql 15 (sqlite supported for local tests), supabase auth/rls migration sql, docker, docker compose
+- research and data extraction: httpx, beautifulsoup4, optional playwright, wikidata api, sec edgar api, texas tdi socrata api, pluggable brave search and google cse adapters
+- integrations: apollo, clay, hubspot, n8n, posthog, optional openai, optional smtp/gmail
+- testing and development: pytest, pytest-asyncio, respx, vitest, testing library, playwright e2e
+
+### architecture
+
+```mermaid
+flowchart LR
+  u[browser] --> fe[next.js 15 frontend]
+  fe -->|rest json + jwt| be[fastapi backend]
+  be --> svc[discovery, research, scoring, outreach, replies]
+  svc --> db[(postgresql 15)]
+  w[async research worker] --> db
+  w -->|httpx / robots.txt / optional playwright| web[public websites]
+  svc --> ext[wikidata, sec edgar, texas tdi, optional apis]
+```
+
+### project structure
+
+```text
+backend/
+  alembic/               database migrations
+  app/api/v1/            fastapi route modules
+  app/core/              config, auth deps, security, rate limit, url safety
+  app/integrations/      apollo, clay, email, hubspot, n8n, posthog, sec_edgar, texas_tdi, web_search, wikidata
+  app/models/            sqlalchemy orm models (32 tables)
+  app/schemas/           pydantic request/response schemas
+  app/services/          discovery, research, multi-source verification, qualification, scoring, outreach, replies
+  tests/                 pytest automated test suite
+frontend/
+  src/app/               next.js app router pages (14 workspace tabs + company detail + auth)
+  src/components/        app shell and reusable ui components
+  src/lib/               api client, auth context, types, helpers
+  src/test/              vitest unit tests
+  e2e/                   playwright e2e spec
+docs/                    architecture, schema, deployment, and platform documentation
+n8n/                     example workflow json definitions
+supabase/                postgresql rls and full-text search migration sql
+```
+
+### getting started
+
+prerequisites: python 3.11+, node.js 20+, postgresql 15 (or docker compose).
+
+1. clone and configure environment:
 
 ```bash
+git clone https://github.com/prempalhade3-code/ramain-growth-engine.git
+cd ramain-growth-engine
 cp .env.example .env
 ```
 
-By default in local development without Docker Postgres, FastAPI uses `sqlite+aiosqlite:///./ramain_dev.db` automatically so you can run the entire platform immediately. For PostgreSQL/Supabase, set `DATABASE_URL` and `DATABASE_SYNC_URL` in `.env`.
+2. start postgresql (or full stack) with docker compose:
 
-### 2. Run the Backend (FastAPI)
+```bash
+docker compose up -d postgres
+```
+
+3. install and run the backend:
 
 ```bash
 cd backend
-python3 -m venv .venv
+python -m venv .venv
 source .venv/bin/activate
 pip install -r requirements.txt
 alembic upgrade head
-uvicorn app.main:app --reload --port 8000
+uvicorn app.main:app --host 127.0.0.1 --port 8000
 ```
 
-API documentation is available at `http://localhost:8000/docs` and health check at `http://localhost:8000/health`.
-
-### 3. Run the Frontend (Next.js)
+4. install and run the frontend:
 
 ```bash
 cd frontend
@@ -50,55 +110,48 @@ npm install
 npm run dev
 ```
 
-Open `http://localhost:3000/signup` to create your first workspace (provisions US ICP defaults, 14 pipeline stages, scoring weights, and integration rows automatically).
+open `http://127.0.0.1:3000`.
 
-### 4. Run with Docker Compose (PostgreSQL + Backend + Frontend + n8n)
+### environment variables
+
+see `.env.example` for the full list. common variables:
+
+- `DATABASE_URL` / `DATABASE_SYNC_URL`: postgresql connection strings
+- `SECRET_KEY`: jwt signing secret (minimum 32 chars in production)
+- `ALLOWED_ORIGINS`: comma-separated cors origins
+- `NEXT_PUBLIC_API_URL`: backend api base url for the frontend
+- `SEC_EDGAR_USER_AGENT`: descriptive user-agent required by sec fair access policy
+- `APOLLO_API_KEY` / `APOLLO_DAILY_CREDIT_LIMIT`: optional apollo integration and credit cap
+- `CLAY_WEBHOOK_URL` / `CLAY_WEBHOOK_SECRET`: optional clay webhook integration
+- `BRAVE_SEARCH_API_KEY` or `GOOGLE_CSE_API_KEY` + `GOOGLE_CSE_CX`: optional live open-web search providers
+- `EMAIL_PROVIDER`: `none` (default), `mock`, `gmail`, or `smtp`
+- `CALENDAR_PROVIDER`: `manual` (default) or `google_calendar`
+- `RESEARCH_ENABLE_PLAYWRIGHT`: `false` by default
+
+never commit `.env` files or real credentials.
+
+### current limitations
+
+- live open-web search for news, third-party job boards, and industry publications requires configuring `BRAVE_SEARCH_API_KEY` or `GOOGLE_CSE_API_KEY` + `GOOGLE_CSE_CX`.
+- regional insurance entities absent from wikidata require either manual domain entry or an external search/enrichment key before deep crawling.
+- live email sending is disabled by default (`EMAIL_PROVIDER=none`) and calendar sync is manual (`CALENDAR_PROVIDER=manual`).
+- hubspot, n8n, and posthog adapters are implemented but require external credentials for live verification.
+- the background research worker runs inside the fastapi process via asyncio.
+
+### development
+
+run backend tests:
 
 ```bash
-docker compose up -d --build
+cd backend && .venv/bin/pytest -q
 ```
 
----
-
-## Optional Third-Party Integration Setup
-
-The application remains fully operational when optional providers are disconnected.
-
-- **Authentication Mode (Single Active Mode)**:
-  - **Supabase Auth mode**: Activate by setting `NEXT_PUBLIC_SUPABASE_URL`, `NEXT_PUBLIC_SUPABASE_ANON_KEY`, `SUPABASE_URL`, `SUPABASE_ANON_KEY`, and `SUPABASE_JWT_SECRET`. The frontend signs in/up via Supabase Auth, exchanges tokens at `POST /api/v1/auth/supabase/exchange`, refreshes sessions automatically, and signs out cleanly. Apply `supabase/migrations/202612190001_initial_rls_and_fts.sql` for Row Level Security and full-text search indexes.
-  - **Local HS256 JWT mode**: Active when Supabase env vars are blank (zero external accounts required for local development/testing).
-- **Apollo**: Set `APOLLO_API_KEY` and `APOLLO_DAILY_CREDIT_LIMIT`. Restricted free-tier endpoints degrade gracefully with manual CSV guidance.
-- **Clay**: Export qualified leads from `/integrations` or configure `CLAY_WEBHOOK_URL` / `CLAY_WEBHOOK_SECRET` for Table Webhook push and inbound `/api/v1/webhooks/clay/{team_id}` callbacks.
-- **HubSpot**: Set `HUBSPOT_ACCESS_TOKEN` (Private App token with CRM Company/Contact/Deal scopes). Sync manually from Company/Integrations pages with domain/email duplicate checks.
-- **n8n**: Import workflows from `n8n/workflows/` into n8n Community Edition (`http://localhost:5678`) and set `N8N_WEBHOOK_BASE_URL` and `N8N_WEBHOOK_SECRET`.
-- **PostHog**: Set `POSTHOG_API_KEY` and `NEXT_PUBLIC_POSTHOG_KEY` (all personal contact fields and email contents are stripped before sending).
-
----
-
-## Running Automated Tests
-
-All automated tests run hermetically with mocked external APIs (`respx`) so zero Apollo/Clay/OpenAI credits are consumed.
+run frontend tests and production build:
 
 ```bash
-# Backend Pytest suite
-cd backend && .venv/bin/pytest -v
-
-# Frontend Vitest unit tests
-cd frontend && npm test
-
-# Frontend production typecheck & build
-cd frontend && npm run build
-
-# End-to-end Playwright suite (with backend & frontend running)
-cd frontend && npm run test:e2e
+cd frontend && npm test && npx tsc --noEmit && npm run build
 ```
 
----
+### license
 
-## Documentation
-
-- [System Architecture](docs/ARCHITECTURE.md)
-- [Database Schema](docs/DATABASE_SCHEMA.md)
-- [Deployment & Cost Alternatives](docs/DEPLOYMENT.md)
-- [n8n Setup Guide](n8n/README.md)
-- [Implementation Checklist](docs/IMPLEMENTATION_CHECKLIST.md)
+no license has been selected yet.
