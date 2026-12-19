@@ -87,6 +87,33 @@ def infer_category_from_text(name: str, desc: str) -> tuple[str, str]:
     return "other", "Unclassified Insurance Entity (verify line)"
 
 
+def _build_search_variants(company_name: str) -> List[str]:
+    """Generate conservative deduplicated search variants for Wikidata entity lookup."""
+    raw = re.sub(r"\s+", " ", (company_name or "").strip())
+    if not raw:
+        return []
+    variants: List[str] = [raw]
+    # Strip trailing legal entity suffixes (Inc, LLC, Corp, etc.)
+    no_legal = re.sub(
+        r",?\s*\b(incorporated|inc|llc|llp|lp|ltd|limited|plc|corporation|corp|company|co)\.?$",
+        "",
+        raw,
+        flags=re.IGNORECASE,
+    ).strip(" ,.-")
+    if no_legal and no_legal.lower() not in {v.lower() for v in variants}:
+        variants.append(no_legal)
+    # Strip trailing common US insurance subsidiary/agency descriptors
+    no_desc = re.sub(
+        r",?\s*\b(risk management services|insurance agency|insurance services|general agency|claims administration|claims management|management services|insurance company|agency)\b.*$",
+        "",
+        no_legal or raw,
+        flags=re.IGNORECASE,
+    ).strip(" ,.-")
+    if no_desc and len(no_desc) >= 3 and no_desc.lower() not in {v.lower() for v in variants}:
+        variants.append(no_desc)
+    return variants[:3]
+
+
 class WikidataAdapter(BaseIntegrationAdapter):
     provider_name = "wikidata"
 
@@ -219,77 +246,86 @@ class WikidataAdapter(BaseIntegrationAdapter):
             return AdapterResult(ok=False, message=f"Wikidata discovery failed: {exc}")
 
     async def resolve_official_website(self, company_name: str) -> Optional[Dict[str, Any]]:
-        """Safely resolve a verified official US website (P856) + metadata from Wikidata."""
+        """Safely resolve a verified official US website (P856) + metadata from Wikidata using multiple name variants."""
         core_target = _core_tokens(company_name)
         if not core_target:
             return None
+        variants = _build_search_variants(company_name)
+        seen_qids: set[str] = set()
         try:
-            s_resp = await self._request_with_retry(
-                "GET",
-                WIKIDATA_API_URL,
-                headers=self._headers(),
-                params={"action": "wbsearchentities", "search": company_name, "language": "en", "limit": "3", "format": "json"},
-                timeout=8.0,
-                max_retries=1,
-            )
-            if s_resp.status_code != 200:
-                return None
-            hits = s_resp.json().get("search") or []
-            for h in hits:
-                qid = h.get("id")
-                label = str(h.get("label") or "")
-                desc = str(h.get("description") or "")
-                desc_low = desc.lower()
-                if not qid or any(b in desc_low for b in BAD_ENTITY_DESC_TERMS):
-                    continue
-                if not any(t in desc_low for t in INSURANCE_DESC_TERMS):
-                    continue
-                core_hit = _core_tokens(label)
-                if not core_hit:
-                    continue
-                overlap = len(core_target & core_hit) / max(1, min(len(core_target), len(core_hit)))
-                if overlap < 0.7:
-                    continue
-
-                e_resp = await self._request_with_retry(
+            for query_text in variants:
+                s_resp = await self._request_with_retry(
                     "GET",
-                    WIKIDATA_ENTITY_URL.format(qid=qid),
+                    WIKIDATA_API_URL,
                     headers=self._headers(),
+                    params={"action": "wbsearchentities", "search": query_text, "language": "en", "limit": "5", "format": "json"},
                     timeout=8.0,
                     max_retries=1,
                 )
-                if e_resp.status_code != 200:
+                if s_resp.status_code != 200:
                     continue
-                ent = (e_resp.json().get("entities") or {}).get(qid) or {}
-                claims = ent.get("claims") or {}
-                p17 = [
-                    c.get("mainsnak", {}).get("datavalue", {}).get("value", {}).get("id")
-                    for c in claims.get("P17", [])
-                ]
-                if "Q30" not in p17:
-                    continue
-                p856 = claims.get("P856", [])
-                raw_site = p856[0].get("mainsnak", {}).get("datavalue", {}).get("value") if p856 else None
-                website = validate_wikidata_website(raw_site)
-                if not website:
-                    continue
-                emp_claims = claims.get("P1128", [])
-                emp_count = None
-                if emp_claims:
-                    amt = emp_claims[0].get("mainsnak", {}).get("datavalue", {}).get("value", {}).get("amount")
-                    if amt:
-                        try:
-                            emp_count = int(float(str(amt).lstrip("+")))
-                        except ValueError:
-                            emp_count = None
-                return {
-                    "qid": qid,
-                    "website": website,
-                    "domain": urlparse(website).netloc.removeprefix("www."),
-                    "description": desc,
-                    "employee_count": emp_count,
-                    "wikidata_url": f"https://www.wikidata.org/wiki/{qid}",
-                }
+                hits = s_resp.json().get("search") or []
+                for h in hits:
+                    qid = h.get("id")
+                    if not qid or qid in seen_qids:
+                        continue
+                    seen_qids.add(qid)
+                    label = str(h.get("label") or "")
+                    desc = str(h.get("description") or "")
+                    desc_low = desc.lower()
+                    if any(b in desc_low for b in BAD_ENTITY_DESC_TERMS):
+                        continue
+                    if not any(t in desc_low for t in INSURANCE_DESC_TERMS):
+                        continue
+                    core_hit = _core_tokens(label)
+                    if not core_hit:
+                        continue
+                    overlap = len(core_target & core_hit) / max(1, min(len(core_target), len(core_hit)))
+                    if overlap < 0.7:
+                        continue
+
+                    e_resp = await self._request_with_retry(
+                        "GET",
+                        WIKIDATA_ENTITY_URL.format(qid=qid),
+                        headers=self._headers(),
+                        timeout=8.0,
+                        max_retries=1,
+                    )
+                    if e_resp.status_code != 200:
+                        continue
+                    ent = (e_resp.json().get("entities") or {}).get(qid) or {}
+                    claims = ent.get("claims") or {}
+                    p17 = [
+                        c.get("mainsnak", {}).get("datavalue", {}).get("value", {}).get("id")
+                        for c in claims.get("P17", [])
+                    ]
+                    if "Q30" not in p17:
+                        continue
+                    p856 = claims.get("P856", [])
+                    raw_site = p856[0].get("mainsnak", {}).get("datavalue", {}).get("value") if p856 else None
+                    website = validate_wikidata_website(raw_site)
+                    if not website:
+                        continue
+                    emp_claims = claims.get("P1128", [])
+                    emp_count = None
+                    if emp_claims:
+                        amt = emp_claims[0].get("mainsnak", {}).get("datavalue", {}).get("value", {}).get("amount")
+                        if amt:
+                            try:
+                                emp_count = int(float(str(amt).lstrip("+")))
+                            except ValueError:
+                                emp_count = None
+                    return {
+                        "qid": qid,
+                        "website": website,
+                        "domain": urlparse(website).netloc.removeprefix("www."),
+                        "description": desc,
+                        "employee_count": emp_count,
+                        "wikidata_url": f"https://www.wikidata.org/wiki/{qid}",
+                        "confidence": "high" if overlap >= 0.9 else "medium",
+                        "matched_query": query_text,
+                        "name_overlap": round(overlap, 2),
+                    }
         except Exception:
             return None
         return None

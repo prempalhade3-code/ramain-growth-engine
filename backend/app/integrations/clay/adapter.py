@@ -30,13 +30,18 @@ class ClayAdapter(BaseIntegrationAdapter):
         if not self.webhook_url:
             return AdapterResult(
                 ok=False,
-                message="Clay Monitor Webhook URL not configured. Use CSV Export/Import workflow or add CLAY_WEBHOOK_URL.",
+                message="Clay is not connected. Add a webhook URL or use CSV export and import.",
                 details={"manual_csv_supported": True, "webhook_verified": False},
             )
         return AdapterResult(
             ok=False,
-            message="Clay Monitor Webhook URL is configured, but Clay webhooks cannot be pinged without creating a row. Push 1 test prospect or use CSV export/import.",
-            details={"webhook_configured": True, "webhook_verified": False, "manual_csv_supported": True},
+            message="Clay is configured. A test record is required to verify data delivery.",
+            details={
+                "webhook_configured": True,
+                "webhook_verified": False,
+                "manual_csv_supported": True,
+                "diagnostic": "Clay webhooks accept inbound row payloads only and cannot be pinged without creating a row.",
+            },
         )
 
     async def enrich_company(self, domain: str) -> AdapterResult:

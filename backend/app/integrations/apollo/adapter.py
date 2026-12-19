@@ -223,11 +223,28 @@ class ApolloAdapter(BaseIntegrationAdapter):
             "per_page": min(max(int(query.get("per_page", 10)), 1), 100),
         }
         if query.get("domain"):
-            payload["q_organization_domains"] = query["domain"]
+            clean_dom = (
+                str(query["domain"])
+                .strip()
+                .lower()
+                .removeprefix("https://")
+                .removeprefix("http://")
+                .removeprefix("www.")
+                .split("/")[0]
+            )
+            if clean_dom:
+                payload["q_organization_domains"] = clean_dom
+        if query.get("organization_name"):
+            payload["q_organization_name"] = str(query["organization_name"]).strip()
         if query.get("titles"):
-            payload["person_titles"] = query["titles"]
+            payload["person_titles"] = list(query["titles"])
         if query.get("seniorities"):
-            payload["person_seniorities"] = query["seniorities"]
+            payload["person_seniorities"] = list(query["seniorities"])
+        if query.get("location"):
+            payload["person_locations"] = [str(query["location"]).strip()]
+        if query.get("department"):
+            # Include department filter as keyword hint without fabricating Apollo internal taxonomy IDs
+            payload["q_keywords"] = str(query["department"]).strip()
 
         try:
             resp = await self._request_with_retry(
@@ -245,6 +262,13 @@ class ApolloAdapter(BaseIntegrationAdapter):
                     message="Apollo people search API is restricted on your current plan. Add contacts manually or via CSV.",
                     details={"blocked": True, "rate_limits": rate_limits},
                 )
+            if resp.status_code == 429:
+                return AdapterResult(
+                    ok=False,
+                    error_code="429",
+                    message="Apollo rate limit exceeded during people search. Wait before retrying.",
+                    details={"rate_limits": rate_limits},
+                )
             if resp.status_code != 200:
                 return AdapterResult(
                     ok=False,
@@ -253,7 +277,9 @@ class ApolloAdapter(BaseIntegrationAdapter):
                     details={"rate_limits": rate_limits},
                 )
 
-            people = resp.json().get("people") or []
+            body = resp.json()
+            people = body.get("people") or []
+            pagination = body.get("pagination") or {}
             contacts: List[Dict[str, Any]] = []
             for p in people:
                 first_name = p.get("first_name") or ""
@@ -262,8 +288,8 @@ class ApolloAdapter(BaseIntegrationAdapter):
                 if not name:
                     continue
                 email = p.get("email")
-                # Never mark placeholder/locked emails as verified
-                if email and "email_not_unlocked" in email:
+                # Never store placeholder/locked emails
+                if email and "email_not_unlocked" in str(email):
                     email = None
                 is_obfuscated = bool(p.get("last_name_obfuscated") and not p.get("last_name"))
                 contacts.append(
@@ -273,16 +299,24 @@ class ApolloAdapter(BaseIntegrationAdapter):
                         "email": email,
                         "public_profile_url": p.get("linkedin_url"),
                         "apollo_person_id": p.get("id"),
-                        "verification_status": "source_verified" if (email and not is_obfuscated) else "unverified",
+                        # Never claim a contact is verified merely because Apollo returned it
+                        "verification_status": "unverified",
                         "obfuscated": is_obfuscated,
+                        "organization_name": (p.get("organization") or {}).get("name") if isinstance(p.get("organization"), dict) else None,
                     }
                 )
             return AdapterResult(
                 ok=True,
-                message=f"Retrieved {len(contacts)} decision-makers from Apollo api_search (0 credits; run selective reveal for verified emails).",
+                message=f"Retrieved {len(contacts)} decision-makers from Apollo api_search (0 credits; contacts remain unverified until explicitly verified).",
                 data=contacts,
                 credits_consumed=0,
-                details={"rate_limits": rate_limits},
+                details={
+                    "page": pagination.get("page", payload["page"]),
+                    "per_page": pagination.get("per_page", payload["per_page"]),
+                    "total_entries": pagination.get("total_entries", len(contacts)),
+                    "total_pages": pagination.get("total_pages", 1),
+                    "rate_limits": rate_limits,
+                },
             )
         except Exception as exc:
             return AdapterResult(ok=False, message=f"Apollo contact search failed: {exc}")
@@ -344,6 +378,13 @@ class ApolloAdapter(BaseIntegrationAdapter):
                     unsupported=True,
                     error_code=str(resp.status_code),
                     message="Apollo organization enrichment requires a higher plan tier.",
+                )
+            if resp.status_code == 429:
+                return AdapterResult(
+                    ok=False,
+                    error_code="429",
+                    message="Apollo rate limit exceeded during organization enrichment. Wait before retrying.",
+                    details={"rate_limits": _extract_rate_limits(resp.headers)},
                 )
             if resp.status_code != 200:
                 return AdapterResult(
