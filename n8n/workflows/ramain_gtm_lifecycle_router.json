@@ -1,0 +1,95 @@
+{
+  "name": "RamAIn GTM — Lifecycle Webhook Router (10 Events)",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "company_imported",
+        "responseMode": "onReceived",
+        "options": {}
+      },
+      "id": "webhook-company-imported",
+      "name": "Webhook: Company Imported",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [240, 200]
+    },
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "prospect_qualified",
+        "responseMode": "onReceived",
+        "options": {}
+      },
+      "id": "webhook-prospect-qualified",
+      "name": "Webhook: Prospect Qualified",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [240, 380]
+    },
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "outreach_draft_generated",
+        "responseMode": "onReceived",
+        "options": {}
+      },
+      "id": "webhook-outreach-draft",
+      "name": "Webhook: Outreach Draft Generated",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [240, 560]
+    },
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "meeting_booked",
+        "responseMode": "onReceived",
+        "options": {}
+      },
+      "id": "webhook-meeting-booked",
+      "name": "Webhook: Meeting Booked",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [240, 740]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{$env.RAMAIN_API_BASE_URL}}/research/companies/{{$json.data.company_id}}/run",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "=Bearer {{$env.RAMAIN_SERVICE_JWT}}"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "http-trigger-research",
+      "name": "Trigger Backend Research Job",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [540, 200]
+    }
+  ],
+  "connections": {
+    "Webhook: Company Imported": {
+      "main": [
+        [
+          {
+            "node": "Trigger Backend Research Job",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1"
+  }
+}

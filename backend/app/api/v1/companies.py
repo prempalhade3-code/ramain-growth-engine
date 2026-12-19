@@ -1,0 +1,426 @@
+"""Company CRUD, Discovery Search, URL Batch Import, and CSV Upload routes."""
+
+import uuid
+from typing import List, Optional
+
+from fastapi import APIRouter, BackgroundTasks, Depends, File, HTTPException, Query, UploadFile, status
+from sqlalchemy import func, or_, select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.core.deps import AuthContext, get_current_context, require_roles
+from app.db.session import AsyncSessionLocal, get_db
+from app.integrations.apollo.adapter import ApolloAdapter
+from app.models.company import Company, CompanySource, Evidence, OperationalSignal, ResearchJob
+from app.models.crm import Lead
+from app.models.system import Integration, IntegrationSyncLog
+from app.schemas.common import MessageResponse, PaginatedResponse
+from app.schemas.company import (
+    CompanyCreate,
+    CompanyDetailResponse,
+    CompanyResponse,
+    CompanyUpdate,
+    DiscoverySearchRequest,
+    ImportSummaryResponse,
+    UrlBatchImportRequest,
+)
+from app.services.discovery import import_companies_from_csv, upsert_company
+from app.services.events import emit_lifecycle_event
+from app.services.research import run_company_research
+
+router = APIRouter(tags=["Companies & Discovery"])
+
+
+async def _background_research_task(team_id: uuid.UUID, company_id: uuid.UUID, actor_id: uuid.UUID) -> None:
+    async with AsyncSessionLocal() as session:
+        await run_company_research(db=session, team_id=team_id, company_id=company_id, actor_user_id=actor_id)
+        await session.commit()
+
+
+def _to_company_response(company: Company, lead: Optional[Lead] = None) -> CompanyResponse:
+    return CompanyResponse(
+        id=company.id,
+        name=company.name,
+        website=company.website,
+        domain=company.domain,
+        industry=company.industry,
+        sub_industry=company.sub_industry,
+        country=company.country,
+        location=company.location,
+        description=company.description,
+        employee_count=company.employee_count,
+        size_band=company.size_band,
+        discovery_source=company.discovery_source,
+        research_status=company.research_status,
+        qualification_status=company.qualification_status,
+        apollo_org_id=company.apollo_org_id,
+        hubspot_company_id=company.hubspot_company_id,
+        clay_enriched_at=company.clay_enriched_at,
+        last_researched_at=company.last_researched_at,
+        discovered_at=company.discovered_at,
+        lead_id=lead.id if lead else None,
+        lead_score=lead.current_score if lead else None,
+        priority=lead.priority if lead else None,
+        pipeline_stage=lead.pipeline_stage if lead else None,
+    )
+
+
+@router.get("/companies", response_model=PaginatedResponse[CompanyResponse])
+async def list_companies(
+    search: Optional[str] = None,
+    industry: Optional[str] = None,
+    country: Optional[str] = None,
+    research_status: Optional[str] = None,
+    discovery_source: Optional[str] = None,
+    sort_by: str = Query(default="discovered_at", pattern="^(discovered_at|name|industry)$"),
+    sort_dir: str = Query(default="desc", pattern="^(asc|desc)$"),
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=25, ge=1, le=100),
+    ctx: AuthContext = Depends(get_current_context),
+    db: AsyncSession = Depends(get_db),
+):
+    stmt = (
+        select(Company, Lead)
+        .outerjoin(Lead, (Lead.company_id == Company.id) & (Lead.team_id == Company.team_id))
+        .where(Company.team_id == ctx.team.id, Company.is_deleted.is_(False))
+    )
+    if search:
+        like = f"%{search.strip()}%"
+        stmt = stmt.where(
+            or_(
+                Company.name.ilike(like),
+                Company.domain.ilike(like),
+                Company.description.ilike(like),
+            )
+        )
+    if industry:
+        stmt = stmt.where(Company.industry == industry)
+    if country:
+        stmt = stmt.where(Company.country == country)
+    if research_status:
+        stmt = stmt.where(Company.research_status == research_status)
+    if discovery_source:
+        stmt = stmt.where(Company.discovery_source == discovery_source)
+
+    count_stmt = select(func.count()).select_from(stmt.subquery())
+    total = int((await db.execute(count_stmt)).scalar() or 0)
+
+    order_col = getattr(Company, sort_by)
+    stmt = stmt.order_by(order_col.asc() if sort_dir == "asc" else order_col.desc())
+    stmt = stmt.offset((page - 1) * page_size).limit(page_size)
+
+    rows = (await db.execute(stmt)).all()
+    return PaginatedResponse(
+        items=[_to_company_response(c, l) for c, l in rows],
+        total=total,
+        page=page,
+        page_size=page_size,
+    )
+
+
+@router.post("/companies", response_model=CompanyResponse, status_code=201)
+async def create_company(
+    payload: CompanyCreate,
+    ctx: AuthContext = Depends(require_roles(["admin", "growth_lead", "sdr"])),
+    db: AsyncSession = Depends(get_db),
+):
+    try:
+        company, created = await upsert_company(
+            db=db,
+            team_id=ctx.team.id,
+            name=payload.name,
+            website=payload.website,
+            industry=payload.industry,
+            sub_industry=payload.sub_industry,
+            country=payload.country,
+            location=payload.location,
+            description=payload.description,
+            employee_count=payload.employee_count,
+            size_band=payload.size_band,
+            discovery_source=payload.discovery_source,
+            source_url=payload.source_url,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    if not created:
+        raise HTTPException(status_code=409, detail=f"Company with domain '{company.domain}' already exists")
+
+    await emit_lifecycle_event(
+        db=db,
+        team_id=ctx.team.id,
+        event_name="company_imported",
+        entity_type="company",
+        entity_id=str(company.id),
+        payload={"company_id": str(company.id), "domain": company.domain, "industry": company.industry},
+        actor_user_id=ctx.user.id,
+    )
+    await db.commit()
+
+    lead_res = await db.execute(select(Lead).where(Lead.company_id == company.id))
+    return _to_company_response(company, lead_res.scalar_one_or_none())
+
+
+@router.get("/companies/{company_id}", response_model=CompanyDetailResponse)
+async def get_company_detail(
+    company_id: uuid.UUID,
+    ctx: AuthContext = Depends(get_current_context),
+    db: AsyncSession = Depends(get_db),
+):
+    res = await db.execute(
+        select(Company).where(
+            Company.id == company_id,
+            Company.team_id == ctx.team.id,
+            Company.is_deleted.is_(False),
+        )
+    )
+    company = res.scalar_one_or_none()
+    if company is None:
+        raise HTTPException(status_code=404, detail="Company not found")
+
+    lead = (await db.execute(select(Lead).where(Lead.company_id == company.id))).scalar_one_or_none()
+    sources = (
+        await db.execute(select(CompanySource).where(CompanySource.company_id == company.id))
+    ).scalars().all()
+    evidence = (
+        await db.execute(
+            select(Evidence).where(Evidence.company_id == company.id).order_by(Evidence.observed_at.desc())
+        )
+    ).scalars().all()
+    signals = (
+        await db.execute(
+            select(OperationalSignal)
+            .where(OperationalSignal.company_id == company.id)
+            .order_by(OperationalSignal.confidence_score.desc())
+        )
+    ).scalars().all()
+    jobs = (
+        await db.execute(
+            select(ResearchJob).where(ResearchJob.company_id == company.id).order_by(ResearchJob.created_at.desc())
+        )
+    ).scalars().all()
+
+    base = _to_company_response(company, lead)
+    return CompanyDetailResponse(
+        **base.model_dump(),
+        sources=list(sources),
+        evidence=list(evidence),
+        signals=list(signals),
+        research_jobs=list(jobs),
+    )
+
+
+@router.patch("/companies/{company_id}", response_model=CompanyResponse)
+async def update_company(
+    company_id: uuid.UUID,
+    payload: CompanyUpdate,
+    ctx: AuthContext = Depends(require_roles(["admin", "growth_lead", "sdr"])),
+    db: AsyncSession = Depends(get_db),
+):
+    res = await db.execute(
+        select(Company).where(Company.id == company_id, Company.team_id == ctx.team.id, Company.is_deleted.is_(False))
+    )
+    company = res.scalar_one_or_none()
+    if company is None:
+        raise HTTPException(status_code=404, detail="Company not found")
+
+    for field_name, val in payload.model_dump(exclude_unset=True).items():
+        setattr(company, field_name, val)
+
+    await db.commit()
+    await db.refresh(company)
+    lead = (await db.execute(select(Lead).where(Lead.company_id == company.id))).scalar_one_or_none()
+    return _to_company_response(company, lead)
+
+
+@router.delete("/companies/{company_id}", response_model=MessageResponse)
+async def delete_company(
+    company_id: uuid.UUID,
+    ctx: AuthContext = Depends(require_roles(["admin", "growth_lead"])),
+    db: AsyncSession = Depends(get_db),
+):
+    res = await db.execute(
+        select(Company).where(Company.id == company_id, Company.team_id == ctx.team.id, Company.is_deleted.is_(False))
+    )
+    company = res.scalar_one_or_none()
+    if company is None:
+        raise HTTPException(status_code=404, detail="Company not found")
+
+    company.is_deleted = True
+    lead = (await db.execute(select(Lead).where(Lead.company_id == company.id))).scalar_one_or_none()
+    if lead:
+        lead.is_deleted = True
+    await db.commit()
+    return MessageResponse(message=f"Deleted company '{company.name}'")
+
+
+@router.post("/discovery/import-urls", response_model=ImportSummaryResponse)
+async def import_company_urls(
+    payload: UrlBatchImportRequest,
+    background_tasks: BackgroundTasks,
+    ctx: AuthContext = Depends(require_roles(["admin", "growth_lead", "sdr"])),
+    db: AsyncSession = Depends(get_db),
+):
+    imported_ids: List[uuid.UUID] = []
+    duplicates: List[str] = []
+    errors: List[str] = []
+
+    for item in payload.items:
+        try:
+            company, created = await upsert_company(
+                db=db,
+                team_id=ctx.team.id,
+                name=item.name or "",
+                website=item.url,
+                industry=item.industry or "Insurance",
+                country=item.country or "United States",
+                discovery_source="url_import",
+            )
+            if created:
+                imported_ids.append(company.id)
+                await emit_lifecycle_event(
+                    db=db,
+                    team_id=ctx.team.id,
+                    event_name="company_imported",
+                    entity_type="company",
+                    entity_id=str(company.id),
+                    payload={"company_id": str(company.id), "domain": company.domain},
+                    actor_user_id=ctx.user.id,
+                )
+            else:
+                duplicates.append(company.domain)
+        except ValueError as exc:
+            errors.append(f"{item.url}: {exc}")
+
+    await db.commit()
+
+    if payload.trigger_research:
+        for cid in imported_ids:
+            background_tasks.add_task(_background_research_task, ctx.team.id, cid, ctx.user.id)
+
+    return ImportSummaryResponse(
+        imported_count=len(imported_ids),
+        duplicate_count=len(duplicates),
+        error_count=len(errors),
+        imported_company_ids=imported_ids,
+        duplicates=duplicates,
+        errors=errors,
+    )
+
+
+@router.post("/discovery/import-csv", response_model=ImportSummaryResponse)
+async def import_csv(
+    file: UploadFile = File(...),
+    ctx: AuthContext = Depends(require_roles(["admin", "growth_lead", "sdr"])),
+    db: AsyncSession = Depends(get_db),
+):
+    if not file.filename or not file.filename.lower().endswith(".csv"):
+        raise HTTPException(status_code=400, detail="Please upload a valid .csv file")
+
+    content = await file.read()
+    if len(content) > 5 * 1024 * 1024:
+        raise HTTPException(status_code=400, detail="CSV file exceeds 5 MB limit")
+
+    try:
+        summary = await import_companies_from_csv(db=db, team_id=ctx.team.id, file_bytes=content)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    if summary["imported_count"] > 0:
+        await emit_lifecycle_event(
+            db=db,
+            team_id=ctx.team.id,
+            event_name="company_imported",
+            entity_type="batch",
+            entity_id="csv_import",
+            payload={"imported_count": summary["imported_count"], "source": "csv_import"},
+            actor_user_id=ctx.user.id,
+        )
+    await db.commit()
+    return ImportSummaryResponse(**summary)
+
+
+@router.post("/discovery/search")
+async def discovery_search(
+    payload: DiscoverySearchRequest,
+    ctx: AuthContext = Depends(get_current_context),
+    db: AsyncSession = Depends(get_db),
+):
+    """Search either internal discovered companies or connected Apollo API (if permitted)."""
+    if payload.source == "apollo":
+        int_res = await db.execute(
+            select(Integration).where(Integration.team_id == ctx.team.id, Integration.provider == "apollo")
+        )
+        apollo_cfg = int_res.scalar_one_or_none()
+        apollo = ApolloAdapter()
+        if not apollo.api_key:
+            raise HTTPException(
+                status_code=400,
+                detail="Apollo API key is not configured. Add APOLLO_API_KEY or use URL/CSV discovery.",
+            )
+        if apollo_cfg and apollo_cfg.daily_credit_limit is not None:
+            if apollo_cfg.credits_used_today >= apollo_cfg.daily_credit_limit:
+                raise HTTPException(
+                    status_code=429,
+                    detail="Daily Apollo credit limit reached for this team. Adjust limit in Integrations.",
+                )
+
+        res = await apollo.search_companies(payload.model_dump())
+        if apollo_cfg:
+            apollo_cfg.credits_used_today += res.credits_consumed
+            db.add(
+                IntegrationSyncLog(
+                    team_id=ctx.team.id,
+                    provider="apollo",
+                    operation="search_companies",
+                    status="success" if res.ok else "error",
+                    records_processed=len(res.data or []) if isinstance(res.data, list) else 0,
+                    credits_consumed=res.credits_consumed,
+                    error_message=None if res.ok else res.message,
+                )
+            )
+            await db.commit()
+
+        if not res.ok:
+            raise HTTPException(status_code=400, detail=res.message)
+        return {"source": "apollo", "results": res.data, "message": res.message}
+
+    # Internal database search
+    stmt = select(Company).where(Company.team_id == ctx.team.id, Company.is_deleted.is_(False))
+    if payload.industry:
+        stmt = stmt.where(Company.industry == payload.industry)
+    if payload.country:
+        stmt = stmt.where(Company.country == payload.country)
+    if payload.size_band:
+        stmt = stmt.where(Company.size_band == payload.size_band)
+    if payload.keywords:
+        kw_clauses = [
+            or_(Company.name.ilike(f"%{kw}%"), Company.description.ilike(f"%{kw}%"))
+            for kw in payload.keywords
+            if kw.strip()
+        ]
+        if kw_clauses:
+            stmt = stmt.where(or_(*kw_clauses))
+
+    stmt = stmt.order_by(Company.discovered_at.desc()).offset((payload.page - 1) * payload.per_page).limit(payload.per_page)
+    items = (await db.execute(stmt)).scalars().all()
+    return {
+        "source": "internal",
+        "results": [_to_company_response(c).model_dump() for c in items],
+        "message": f"Found {len(items)} matching companies in internal database.",
+    }
+
+
+@router.get("/discovery/history")
+async def discovery_history(
+    ctx: AuthContext = Depends(get_current_context),
+    db: AsyncSession = Depends(get_db),
+):
+    res = await db.execute(
+        select(Company.discovery_source, func.count(Company.id), func.max(Company.discovered_at))
+        .where(Company.team_id == ctx.team.id, Company.is_deleted.is_(False))
+        .group_by(Company.discovery_source)
+    )
+    return [
+        {"source": src, "count": int(cnt), "last_discovered_at": last_dt.isoformat() if last_dt else None}
+        for src, cnt, last_dt in res.all()
+    ]

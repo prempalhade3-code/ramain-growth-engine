@@ -1,0 +1,88 @@
+"""Application configuration via environment variables."""
+
+from functools import lru_cache
+from pathlib import Path
+from typing import List
+
+from pydantic import Field
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+ROOT_ENV = Path(__file__).resolve().parents[3] / ".env"
+BACKEND_ENV = Path(__file__).resolve().parents[2] / ".env"
+
+
+class Settings(BaseSettings):
+    """Typed application settings loaded from environment variables."""
+
+    model_config = SettingsConfigDict(
+        env_file=[str(ROOT_ENV), str(BACKEND_ENV)],
+        env_file_encoding="utf-8",
+        case_sensitive=False,
+        extra="ignore",
+    )
+
+    # Application
+    app_name: str = "RamAIn Growth Engine"
+    app_env: str = "development"
+    debug: bool = True
+    secret_key: str = "dev-insecure-secret-change-in-production"
+    allowed_origins: str = "http://localhost:3000,http://127.0.0.1:3000"
+    access_token_expire_minutes: int = 60 * 24 * 7  # 7 days
+    integration_test_mode: bool = False
+
+    # Database
+    database_url: str = "sqlite+aiosqlite:///./ramain_dev.db"
+    database_sync_url: str = "sqlite:///./ramain_dev.db"
+
+    # Supabase
+    supabase_url: str = ""
+    supabase_anon_key: str = ""
+    supabase_service_role_key: str = ""
+    supabase_jwt_secret: str = ""
+
+    # Optional LLM enhancement
+    openai_api_key: str = ""
+    openai_model: str = "gpt-4o-mini"
+
+    # Apollo
+    apollo_api_key: str = ""
+    apollo_daily_credit_limit: int = 50
+
+    # Clay
+    clay_webhook_url: str = ""
+    clay_webhook_secret: str = ""
+
+    # HubSpot
+    hubspot_access_token: str = ""
+    hubspot_portal_id: str = ""
+    hubspot_auto_sync: bool = False
+
+    # n8n
+    n8n_webhook_base_url: str = ""
+    n8n_webhook_secret: str = ""
+    n8n_api_key: str = ""
+
+    # PostHog
+    posthog_api_key: str = ""
+    posthog_host: str = "https://us.i.posthog.com"
+
+    # Research crawler
+    research_user_agent: str = "RamAInGrowthResearchBot/1.0 (+https://ramain.ai/research-bot)"
+    research_request_timeout_seconds: int = 12
+    research_max_pages_per_company: int = 6
+    research_respect_robots_txt: bool = True
+    research_enable_playwright: bool = False
+
+    @property
+    def cors_origins(self) -> List[str]:
+        return [o.strip() for o in self.allowed_origins.split(",") if o.strip()]
+
+    @property
+    def is_sqlite(self) -> bool:
+        return self.database_url.startswith("sqlite")
+
+
+@lru_cache
+def get_settings() -> Settings:
+    return Settings()
