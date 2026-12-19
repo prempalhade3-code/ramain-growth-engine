@@ -4,7 +4,7 @@ import uuid
 from datetime import datetime
 from typing import Any, Dict, List, Optional
 
-from sqlalchemy import JSON, DateTime, ForeignKey, String, Text, Uuid
+from sqlalchemy import JSON, Boolean, DateTime, ForeignKey, Integer, String, Text, Uuid
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.db.base import Base, UUIDTimestampMixin
@@ -61,6 +61,18 @@ class OutreachDraft(Base, UUIDTimestampMixin):
     approved_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
     sent_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
     follow_up_due_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    evidence_claims: Mapped[List[Dict[str, Any]]] = mapped_column(JSON, default=list, nullable=False)
+    channel: Mapped[str] = mapped_column(String(32), default="email", nullable=False)
+    version_number: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
+    sending_provider: Mapped[Optional[str]] = mapped_column(String(40), nullable=True)
+    sender_email: Mapped[Optional[str]] = mapped_column(String(320), nullable=True)
+    recipient_email: Mapped[Optional[str]] = mapped_column(String(320), nullable=True)
+    provider_message_id: Mapped[Optional[str]] = mapped_column(String(255), nullable=True, index=True)
+    provider_thread_id: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
+    delivery_status: Mapped[Optional[str]] = mapped_column(String(40), nullable=True)
+    send_error: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    rejected_reason: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    is_mock_send: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
 
 
 class OutreachActivity(Base, UUIDTimestampMixin):

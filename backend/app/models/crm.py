@@ -42,6 +42,21 @@ class Contact(Base, UUIDTimestampMixin):
     relevance: Mapped[str] = mapped_column(String(40), default="primary", nullable=False)  # primary | secondary | influencer
     relevance_rationale: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     associated_workflow: Mapped[Optional[str]] = mapped_column(String(200), nullable=True)
+    department: Mapped[Optional[str]] = mapped_column(String(100), nullable=True, index=True)
+    seniority: Mapped[str] = mapped_column(String(40), default="unknown", nullable=False)
+    phone: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    source_url: Mapped[Optional[str]] = mapped_column(String(1000), nullable=True)
+    discovery_method: Mapped[str] = mapped_column(String(64), default="manual", nullable=False)
+    contact_status: Mapped[str] = mapped_column(
+        String(40), default="discovered", nullable=False, index=True
+    )  # discovered | needs_verification | verified | outdated | rejected | do_not_contact
+    confidence_level: Mapped[str] = mapped_column(String(20), default="low", nullable=False)
+    relevance_score: Mapped[int] = mapped_column(Integer, default=0, nullable=False, index=True)
+    relevance_breakdown: Mapped[Dict[str, Any]] = mapped_column(JSON, default=dict, nullable=False)
+    last_verified_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    is_suppressed: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False, index=True)
+    suppression_reason: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
+    notes: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     apollo_person_id: Mapped[Optional[str]] = mapped_column(String(120), nullable=True)
     hubspot_contact_id: Mapped[Optional[str]] = mapped_column(String(120), nullable=True)
     is_deleted: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
@@ -142,6 +157,16 @@ class Deal(Base, UUIDTimestampMixin):
     expected_close_date: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
     hubspot_deal_id: Mapped[Optional[str]] = mapped_column(String(120), nullable=True)
     status: Mapped[str] = mapped_column(String(40), default="open", nullable=False)  # open | won | lost
+    primary_contact_id: Mapped[Optional[uuid.UUID]] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey("contacts.id", ondelete="SET NULL"), nullable=True
+    )
+    currency: Mapped[str] = mapped_column(String(10), default="USD", nullable=False)
+    probability: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    source: Mapped[Optional[str]] = mapped_column(String(80), nullable=True)
+    next_action: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
+    next_action_date: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    notes: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    loss_reason: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
 
 
 class Task(Base, UUIDTimestampMixin):

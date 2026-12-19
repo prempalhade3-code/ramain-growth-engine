@@ -65,6 +65,24 @@ class Company(Base, UUIDTimestampMixin):
     research_profile_json: Mapped[Dict[str, Any]] = mapped_column(JSON, default=dict, nullable=False)
     research_score_override: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     research_score_override_reason: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    # Domain verification & manual enrichment
+    domain_verification_status: Mapped[str] = mapped_column(
+        String(24), default="unverified", nullable=False, index=True
+    )  # verified | probable | unverified
+    domain_source: Mapped[Optional[str]] = mapped_column(String(80), nullable=True)
+    redirect_warning: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    parent_company: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
+    subsidiaries: Mapped[List[str]] = mapped_column(JSON, default=list, nullable=False)
+    # Separate Account Qualification & Buying Intent (distinct from Research Fit)
+    account_fit_score: Mapped[Optional[int]] = mapped_column(Integer, nullable=True, index=True)
+    buying_intent_score: Mapped[Optional[int]] = mapped_column(Integer, nullable=True, index=True)
+    priority_tier: Mapped[Optional[str]] = mapped_column(
+        String(32), nullable=True, index=True
+    )  # tier_1 | tier_2 | tier_3 | research_needed | disqualified
+    qualification_decision: Mapped[Optional[str]] = mapped_column(String(32), nullable=True)
+    qualification_reason: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    next_recommended_action: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    research_completeness_pct: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     qualification_status: Mapped[str] = mapped_column(String(40), default="unreviewed", nullable=False, index=True)
     apollo_org_id: Mapped[Optional[str]] = mapped_column(String(120), nullable=True)
     hubspot_company_id: Mapped[Optional[str]] = mapped_column(String(120), nullable=True)
