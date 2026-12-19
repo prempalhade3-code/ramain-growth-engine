@@ -23,6 +23,7 @@ export default function ContactsPage() {
   const [profileUrl, setProfileUrl] = useState("");
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [errMsg, setErrMsg] = useState<string | null>(null);
+  const [selectedApolloIds, setSelectedApolloIds] = useState<string[]>([]);
 
   const { data: contactsPage, isLoading } = useQuery({
     queryKey: ["contacts", search],
@@ -115,6 +116,27 @@ export default function ContactsPage() {
   const deleteContact = useMutation({
     mutationFn: (id: string) => apiFetch(`/contacts/${id}`, { method: "DELETE" }),
     onSuccess: () => qc.invalidateQueries({ queryKey: ["contacts"] }),
+    onError: (err: Error) => setErrMsg(err.message),
+  });
+
+  const revealApolloContacts = useMutation({
+    mutationFn: () =>
+      apiFetch<{ message: string; revealed_count: number; credits_consumed: number }>(
+        "/integrations/apollo/reveal-contacts",
+        {
+          method: "POST",
+          body: JSON.stringify({
+            contact_ids: selectedApolloIds,
+            confirm_credit_spend: true,
+          }),
+        }
+      ),
+    onSuccess: (res) => {
+      setErrMsg(null);
+      setStatusMsg(`${res.message} (Credits used: ${res.credits_consumed})`);
+      setSelectedApolloIds([]);
+      qc.invalidateQueries({ queryKey: ["contacts"] });
+    },
     onError: (err: Error) => setErrMsg(err.message),
   });
 
@@ -236,7 +258,27 @@ export default function ContactsPage() {
 
         <Card>
           <CardHeader>
-            <CardTitle>Stored Contacts ({contactsPage?.total ?? 0})</CardTitle>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <CardTitle>Stored Contacts ({contactsPage?.total ?? 0})</CardTitle>
+              {selectedApolloIds.length > 0 && (
+                <Button
+                  size="sm"
+                  variant="outline"
+                  disabled={revealApolloContacts.isPending}
+                  onClick={() => {
+                    if (
+                      window.confirm(
+                        `Reveal ${selectedApolloIds.length} Apollo contact(s)? This consumes Apollo enrichment credits.`
+                      )
+                    ) {
+                      revealApolloContacts.mutate();
+                    }
+                  }}
+                >
+                  Reveal Selected Emails ({selectedApolloIds.length})
+                </Button>
+              )}
+            </div>
           </CardHeader>
           <CardContent>
             {isLoading ? (
@@ -252,11 +294,12 @@ export default function ContactsPage() {
                 <table className="w-full text-left text-xs">
                   <thead className="border-b border-border text-muted-foreground">
                     <tr>
+                      <th className="py-2 pr-2 font-medium"></th>
                       <th className="py-2 pr-4 font-medium">Name</th>
                       <th className="py-2 pr-4 font-medium">Title</th>
                       <th className="py-2 pr-4 font-medium">Company</th>
                       <th className="py-2 pr-4 font-medium">Email</th>
-                      <th className="py-2 pr-4 font-medium">Workflow</th>
+                      <th className="py-2 pr-4 font-medium">Workflow &amp; Rationale</th>
                       <th className="py-2 pr-4 font-medium">Source</th>
                       <th className="py-2 pr-4 font-medium">Verification</th>
                       <th className="py-2 text-right font-medium">Actions</th>
@@ -265,11 +308,29 @@ export default function ContactsPage() {
                   <tbody className="divide-y divide-border/70">
                     {contactsPage.items.map((c) => (
                       <tr key={c.id}>
+                        <td className="py-2.5 pr-2">
+                          {c.apollo_person_id ? (
+                            <input
+                              type="checkbox"
+                              checked={selectedApolloIds.includes(c.id)}
+                              onChange={(e) =>
+                                setSelectedApolloIds((prev) =>
+                                  e.target.checked ? [...prev, c.id] : prev.filter((x) => x !== c.id)
+                                )
+                              }
+                            />
+                          ) : null}
+                        </td>
                         <td className="py-2.5 pr-4 font-medium">{c.full_name}</td>
                         <td className="py-2.5 pr-4">{c.job_title}</td>
                         <td className="py-2.5 pr-4">{c.company_name || "—"}</td>
                         <td className="py-2.5 pr-4">{c.email || "—"}</td>
-                        <td className="py-2.5 pr-4">{c.associated_workflow || "—"}</td>
+                        <td className="py-2.5 pr-4 max-w-xs">
+                          <div>{c.associated_workflow || "—"}</div>
+                          {c.relevance_rationale && (
+                            <div className="text-[10px] text-muted-foreground">{c.relevance_rationale}</div>
+                          )}
+                        </td>
                         <td className="py-2.5 pr-4">
                           <Badge tone="outline">{c.data_source}</Badge>
                         </td>

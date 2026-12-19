@@ -65,6 +65,11 @@ class ApolloPeopleSearchRequest(BaseModel):
     per_page: int = Field(default=10, ge=1, le=25)
 
 
+class ApolloPeopleRevealRequest(BaseModel):
+    contact_ids: List[uuid.UUID] = Field(min_length=1, max_length=10)
+    confirm_credit_spend: bool = False
+
+
 class DashboardMetricsResponse(BaseModel):
     total_companies: int
     qualified_leads: int

@@ -8,13 +8,13 @@ RamAIn provides AI employees that operate computers and existing business softwa
 
 ## Core Capabilities
 
-1. **Company Discovery Engine** (`/discovery`): Batch URL import, CSV upload, manual entry, internal search, and credit-guarded Apollo company search with automatic domain normalization and duplicate prevention.
-2. **Operational Problem Intelligence** (`/research`, `/companies/[id]`): `robots.txt`-respecting public website crawler (`httpx` + `BeautifulSoup`) that stores **Observed Evidence** (exact URL + excerpt) strictly separately from **Operational Signal Hypotheses** and RamAIn use-case mappings. Works 100% deterministically with zero paid AI APIs, with optional OpenAI enhancement.
-3. **Explainable Lead Scoring** (`/leads`): Configurable weights (default 30/20/15/15/10/10), Priority tiers (High 75–100, Medium 50–74, Low <50), missing evidence alerts, human overrides, and append-only `lead_scores` audit history.
-4. **Decision-Maker Discovery** (`/contacts`): Workflow-specific title recommendations, public leadership extraction, manual/CSV contact management, verification statuses, and selective Apollo people search.
-5. **Human-Reviewed Outreach Engine** (`/outreach`): Evidence-cited email, LinkedIn intro, and follow-up drafts with mandatory human approval before manual sending and reply/meeting tracking.
+1. **Company Discovery Engine** (`/discovery`): Batch URL import, CSV upload, manual entry, internal search, **SEC EDGAR free US public filings search** (zero API key), and credit-guarded **Apollo company search** (`mixed_companies/search`, 0 credits) with bulk import, pagination, domain normalization, and duplicate prevention.
+2. **Operational Problem Intelligence** (`/research`, `/companies/[id]`): `robots.txt`-respecting public website crawler (`httpx` + `BeautifulSoup`, JSON-LD `Organization`/`Person`/`JobPosting`, ATS board detection, optional **Playwright JS-rendering fallback**) backed by a **durable DB job queue** (stale-job recovery, retries, progress tracking, cancel/retry). Stores **Observed Evidence** (with `page_title` & `verification_status`) strictly separately from **Operational Signal Hypotheses**, **Negative Fit Indicators**, and RamAIn use-case mappings.
+3. **Explainable Lead Scoring** (`/leads`): Configurable 30/20/15/15/10/10 weights, negative-evidence penalties, priority tiers (`high` 75–100, `medium` 50–74, `low` <50, `unqualified`), missing evidence alerts, human overrides, and append-only `lead_scores` audit history.
+4. **Decision-Maker Discovery** (`/contacts`): Workflow-specific title recommendations, `relevance_rationale` explaining why each role maps to detected workflows, public leadership extraction (JSON-LD `Person` + heading/sibling cards + leaf blocks), manual/CSV contact management, verification statuses, 0-credit Apollo `api_search`, and confirmation-guarded `/people/bulk_match` reveal.
+5. **Human-Reviewed Outreach Engine** (`/outreach`): Evidence-cited email, LinkedIn intro, and follow-up drafts with clickable evidence source links and mandatory human approval before manual sending and reply/meeting tracking.
 6. **14-Stage CRM Pipeline** (`/pipeline`): Kanban and Table views across all 14 stages (`discovered` → `won`/`lost`/`disqualified`), deal values, follow-up reminders, and HubSpot synchronization.
-7. **Integrations & Credit Governance** (`/integrations`): Adapter architecture for **Apollo**, **Clay** (webhooks + CSV workflow), **HubSpot CRM v3**, **n8n Community Edition**, and **PostHog** (PII-free analytics).
+7. **Integrations & Credit Governance** (`/integrations`): Adapter architecture for **Apollo**, **Clay** (webhooks + CSV workflow), **HubSpot CRM v3**, **n8n Community Edition**, and **PostHog** (PII-free analytics) with honest statuses (`not_configured`, `configured`, `connected`, `verified`, `error`, `blocked`).
 8. **Live Analytics & Reports** (`/`, `/reports`, `/settings`): Real database KPIs, Recharts funnels/trends, ICP/scoring configuration, RBAC team management, and CSV exports.
 
 ---
@@ -64,7 +64,9 @@ docker compose up -d --build
 
 The application remains fully operational when optional providers are disconnected.
 
-- **Supabase**: Set `SUPABASE_URL`, `SUPABASE_ANON_KEY`, `SUPABASE_JWT_SECRET`, and PostgreSQL `DATABASE_URL` / `DATABASE_SYNC_URL`. Apply `supabase/migrations/202612190001_initial_rls_and_fts.sql` for Row Level Security and full-text search indexes.
+- **Authentication Mode (Single Active Mode)**:
+  - **Supabase Auth mode**: Activate by setting `NEXT_PUBLIC_SUPABASE_URL`, `NEXT_PUBLIC_SUPABASE_ANON_KEY`, `SUPABASE_URL`, `SUPABASE_ANON_KEY`, and `SUPABASE_JWT_SECRET`. The frontend signs in/up via Supabase Auth, exchanges tokens at `POST /api/v1/auth/supabase/exchange`, refreshes sessions automatically, and signs out cleanly. Apply `supabase/migrations/202612190001_initial_rls_and_fts.sql` for Row Level Security and full-text search indexes.
+  - **Local HS256 JWT mode**: Active when Supabase env vars are blank (zero external accounts required for local development/testing).
 - **Apollo**: Set `APOLLO_API_KEY` and `APOLLO_DAILY_CREDIT_LIMIT`. Restricted free-tier endpoints degrade gracefully with manual CSV guidance.
 - **Clay**: Export qualified leads from `/integrations` or configure `CLAY_WEBHOOK_URL` / `CLAY_WEBHOOK_SECRET` for Table Webhook push and inbound `/api/v1/webhooks/clay/{team_id}` callbacks.
 - **HubSpot**: Set `HUBSPOT_ACCESS_TOKEN` (Private App token with CRM Company/Contact/Deal scopes). Sync manually from Company/Integrations pages with domain/email duplicate checks.

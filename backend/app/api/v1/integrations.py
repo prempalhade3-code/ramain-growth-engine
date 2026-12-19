@@ -24,6 +24,7 @@ from app.models.company import Company
 from app.models.crm import Contact, Deal, Lead
 from app.models.system import Integration, IntegrationSyncLog, Notification
 from app.schemas.integrations import (
+    ApolloPeopleRevealRequest,
     ApolloPeopleSearchRequest,
     ClayWebhookTriggerRequest,
     HubSpotSyncRequest,
@@ -143,11 +144,29 @@ async def test_integration(
         row.status = "connected"
         row.last_error = None
         row.last_sync_at = now
+    elif result.details.get("blocked"):
+        row.status = "blocked"
+        row.last_error = result.message
     elif provider == "clay" and result.details.get("webhook_configured"):
         row.status = "configured"
         row.last_error = result.message
+    elif provider == "apollo" and not get_settings().apollo_api_key:
+        row.status = "not_configured"
+        row.last_error = result.message
+    elif provider == "hubspot" and not get_settings().hubspot_access_token:
+        row.status = "not_configured"
+        row.last_error = result.message
+    elif provider == "n8n" and not ((row.config or {}).get("webhook_base_url") or get_settings().n8n_webhook_base_url):
+        row.status = "not_configured"
+        row.last_error = result.message
+    elif provider == "posthog" and not get_settings().posthog_api_key:
+        row.status = "not_configured"
+        row.last_error = result.message
+    elif provider == "clay" and not ((row.config or {}).get("webhook_url") or get_settings().clay_webhook_url):
+        row.status = "not_configured"
+        row.last_error = result.message
     else:
-        row.status = "disconnected"
+        row.status = "error"
         row.last_error = result.message
 
     db.add(
@@ -223,6 +242,7 @@ async def apollo_people_search(
     )
 
     if not result.ok:
+        apollo_row.status = "blocked" if result.details.get("blocked") else "error"
         apollo_row.last_error = result.message
         await db.commit()
         raise HTTPException(status_code=400, detail=result.message)
@@ -244,10 +264,100 @@ async def apollo_people_search(
         )
         saved_count += 1
 
+    apollo_row.status = "verified"
     apollo_row.last_sync_at = datetime.now(timezone.utc)
     apollo_row.last_error = None
     await db.commit()
-    return {"message": result.message, "contacts_saved": saved_count}
+    return {"message": result.message, "contacts_saved": saved_count, "rate_limits": result.details.get("rate_limits", {})}
+
+
+@router.post("/integrations/apollo/reveal-contacts")
+async def apollo_reveal_contacts(
+    payload: ApolloPeopleRevealRequest,
+    ctx: AuthContext = Depends(require_roles(["admin", "growth_lead", "sdr"])),
+    db: AsyncSession = Depends(get_db),
+):
+    """Selectively reveal Apollo contact names & business emails via /people/bulk_match (credit-guarded)."""
+    if not payload.confirm_credit_spend:
+        raise HTTPException(
+            status_code=400,
+            detail="Explicit confirmation required (confirm_credit_spend=true) before consuming Apollo reveal credits.",
+        )
+
+    apollo_row = (
+        await db.execute(
+            select(Integration).where(Integration.team_id == ctx.team.id, Integration.provider == "apollo")
+        )
+    ).scalar_one()
+    _reset_daily_credits_if_needed(apollo_row)
+    if (
+        apollo_row.daily_credit_limit is not None
+        and apollo_row.credits_used_today + len(payload.contact_ids) > apollo_row.daily_credit_limit
+    ):
+        raise HTTPException(status_code=429, detail="Revealing these contacts would exceed the daily Apollo credit limit.")
+
+    contacts = (
+        await db.execute(
+            select(Contact).where(
+                Contact.team_id == ctx.team.id,
+                Contact.id.in_(payload.contact_ids),
+                Contact.is_deleted.is_(False),
+            )
+        )
+    ).scalars().all()
+    if not contacts:
+        raise HTTPException(status_code=404, detail="No matching contacts found")
+
+    person_ids = [c.apollo_person_id for c in contacts if c.apollo_person_id]
+    if not person_ids:
+        raise HTTPException(status_code=400, detail="Selected contacts do not have Apollo person IDs to reveal.")
+
+    adapter = ApolloAdapter()
+    result = await adapter.enrich_people_bulk(person_ids)
+    apollo_row.credits_used_today += result.credits_consumed
+    db.add(
+        IntegrationSyncLog(
+            team_id=ctx.team.id,
+            provider="apollo",
+            operation="reveal_contacts_bulk_match",
+            status="success" if result.ok else "error",
+            records_processed=len(result.data or []) if isinstance(result.data, list) else 0,
+            credits_consumed=result.credits_consumed,
+            error_message=None if result.ok else result.message,
+        )
+    )
+    if not result.ok:
+        apollo_row.status = "blocked" if result.details.get("blocked") else "error"
+        apollo_row.last_error = result.message
+        await db.commit()
+        raise HTTPException(status_code=400, detail=result.message)
+
+    by_apollo_id = {c.apollo_person_id: c for c in contacts if c.apollo_person_id}
+    revealed = 0
+    for match in result.data or []:
+        if not isinstance(match, dict):
+            continue
+        pid = match.get("id")
+        contact = by_apollo_id.get(pid)
+        if contact is None:
+            continue
+        if match.get("name"):
+            contact.full_name = str(match["name"]).strip()
+        if match.get("title"):
+            contact.job_title = str(match["title"]).strip()
+        email = match.get("email")
+        if email and "email_not_unlocked" not in str(email):
+            contact.email = str(email).strip().lower()
+            contact.verification_status = "source_verified"
+        if match.get("linkedin_url"):
+            contact.public_profile_url = str(match["linkedin_url"])
+        revealed += 1
+
+    apollo_row.status = "verified"
+    apollo_row.last_sync_at = datetime.now(timezone.utc)
+    apollo_row.last_error = None
+    await db.commit()
+    return {"message": result.message, "revealed_count": revealed, "credits_consumed": result.credits_consumed}
 
 
 @router.post("/integrations/apollo/enrich/{company_id}")
@@ -288,6 +398,7 @@ async def apollo_enrich_company(
         )
     )
     if not result.ok:
+        apollo_row.status = "blocked" if result.details.get("blocked") else "error"
         apollo_row.last_error = result.message
         await db.commit()
         raise HTTPException(status_code=400, detail=result.message)
@@ -303,6 +414,7 @@ async def apollo_enrich_company(
         if org.get("city") or org.get("state"):
             comp.location = ", ".join(filter(None, [org.get("city"), org.get("state")]))
 
+    apollo_row.status = "verified"
     apollo_row.last_sync_at = datetime.now(timezone.utc)
     apollo_row.last_error = None
     await recalculate_lead_score(db=db, team_id=ctx.team.id, company_id=comp.id, actor_user_id=ctx.user.id)
@@ -515,7 +627,7 @@ async def sync_to_hubspot(
                 d.hubspot_deal_id = d_res.data.get("hubspot_deal_id")
                 deals_synced += 1
 
-    hs_row.status = "connected"
+    hs_row.status = "verified"
     hs_row.last_sync_at = datetime.now(timezone.utc)
     hs_row.last_error = None
     db.add(
@@ -579,6 +691,13 @@ async def receive_clay_webhook(
         comp.location = str(payload["location"])
     comp.clay_enriched_at = datetime.now(timezone.utc)
 
+    clay_row_in = (
+        await db.execute(select(Integration).where(Integration.team_id == team_id, Integration.provider == "clay"))
+    ).scalar_one_or_none()
+    if clay_row_in is not None:
+        clay_row_in.status = "verified"
+        clay_row_in.last_sync_at = datetime.now(timezone.utc)
+        clay_row_in.last_error = None
     await recalculate_lead_score(db=db, team_id=team_id, company_id=comp.id)
     db.add(
         IntegrationSyncLog(

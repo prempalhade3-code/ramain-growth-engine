@@ -72,7 +72,9 @@ async def list_contacts(
             verification_status=c.verification_status,
             collected_at=c.collected_at,
             relevance=c.relevance,
+            relevance_rationale=c.relevance_rationale,
             associated_workflow=c.associated_workflow,
+            apollo_person_id=c.apollo_person_id,
             hubspot_contact_id=c.hubspot_contact_id,
         )
         for c, comp_name in rows
@@ -136,7 +138,9 @@ async def create_contact(
         verification_status=contact.verification_status,
         collected_at=contact.collected_at,
         relevance=contact.relevance,
+        relevance_rationale=contact.relevance_rationale,
         associated_workflow=contact.associated_workflow,
+        apollo_person_id=contact.apollo_person_id,
         hubspot_contact_id=contact.hubspot_contact_id,
     )
 
@@ -177,7 +181,9 @@ async def update_contact(
         verification_status=contact.verification_status,
         collected_at=contact.collected_at,
         relevance=contact.relevance,
+        relevance_rationale=contact.relevance_rationale,
         associated_workflow=contact.associated_workflow,
+        apollo_person_id=contact.apollo_person_id,
         hubspot_contact_id=contact.hubspot_contact_id,
     )
 

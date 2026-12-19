@@ -60,10 +60,12 @@ class EvidenceResponse(BaseModel):
     id: uuid.UUID
     company_id: uuid.UUID
     source_url: str
+    page_title: Optional[str] = None
     page_type: str
     observed_fact: str
     excerpt: str
     extraction_method: str
+    verification_status: str = "observed"
     observed_at: datetime
 
     model_config = {"from_attributes": True}
@@ -90,6 +92,12 @@ class ResearchJobResponse(BaseModel):
     id: uuid.UUID
     company_id: uuid.UUID
     status: str
+    attempts: int = 0
+    max_attempts: int = 3
+    progress_pct: int = 0
+    current_step: Optional[str] = None
+    next_retry_at: Optional[datetime] = None
+    cancelled_at: Optional[datetime] = None
     pages_crawled: int
     evidence_found: int
     signals_found: int
@@ -155,12 +163,35 @@ class ManualEvidenceCreate(BaseModel):
     reanalyze_signals: bool = True
 
 
+class BulkCompanyImportItem(BaseModel):
+    name: str = Field(min_length=1, max_length=255)
+    website: str = Field(min_length=3, max_length=500)
+    industry: Optional[str] = "Insurance"
+    sub_industry: Optional[str] = None
+    country: Optional[str] = "United States"
+    location: Optional[str] = None
+    description: Optional[str] = None
+    employee_count: Optional[int] = Field(default=None, ge=1)
+    size_band: Optional[str] = None
+    discovery_source: str = Field(default="discovery_import", max_length=80)
+    source_url: Optional[str] = None
+    apollo_org_id: Optional[str] = None
+
+
+class BulkCompanyImportRequest(BaseModel):
+    items: List[BulkCompanyImportItem] = Field(min_length=1, max_length=50)
+    trigger_research: bool = False
+
+
 class DiscoverySearchRequest(BaseModel):
     industry: Optional[str] = None
     country: str = "United States"
     keywords: List[str] = []
+    business_categories: List[str] = []
+    domain: Optional[str] = None
     size_band: Optional[str] = None
+    employee_range: Optional[str] = None
     workflows: List[str] = []
-    source: str = "internal"  # internal | apollo
+    source: str = "internal"  # internal | apollo | sec_edgar
     per_page: int = Field(default=25, ge=1, le=50)
     page: int = Field(default=1, ge=1)

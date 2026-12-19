@@ -67,12 +67,18 @@ class Settings(BaseSettings):
     posthog_api_key: str = ""
     posthog_host: str = "https://us.i.posthog.com"
 
-    # Research crawler
+    # Research crawler & durable worker
     research_user_agent: str = "RamAInGrowthResearchBot/1.0 (+https://ramain.ai/research-bot)"
     research_request_timeout_seconds: int = 12
-    research_max_pages_per_company: int = 6
+    research_max_pages_per_company: int = 8
     research_respect_robots_txt: bool = True
     research_enable_playwright: bool = False
+    playwright_chromium_executable_path: str = ""
+    enable_research_worker: bool = True
+    research_worker_poll_seconds: int = 2
+
+    # SEC EDGAR (free official US public company filings API; requires descriptive User-Agent)
+    sec_edgar_user_agent: str = "RamAInGrowthEngine research@ramain.ai"
 
     @property
     def cors_origins(self) -> List[str]:

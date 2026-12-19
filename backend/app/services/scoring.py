@@ -32,7 +32,25 @@ RELEVANT_BUYER_TERMS = (
 )
 
 
-def compute_priority(score: int, cfg: ScoringConfig) -> str:
+def compute_priority(
+    score: int,
+    cfg: ScoringConfig,
+    *,
+    is_disqualified: bool = False,
+    strong_negative: bool = False,
+) -> str:
+    """Classify lead priority into high / medium / low / unqualified.
+
+    Weight model rationale (sum = 100):
+    - Repetitive manual workflows (30): primary buying trigger for RamAIn UI agents.
+    - Multiple software systems / portals (20): strongest moat over pure API tools.
+    - Relevant operational hiring (15): confirms manual queue scaling in public job data.
+    - Industry relevance (15): weights ICP operational density without qualifying alone.
+    - Potential workflow volume (10): prioritizes repeatable ROI scale.
+    - Relevant decision-maker identified (10): readiness signal only; cannot qualify alone.
+    """
+    if is_disqualified or strong_negative:
+        return "unqualified"
     if score >= cfg.high_priority_threshold:
         return "high"
     if score >= cfg.medium_priority_threshold:
@@ -202,8 +220,35 @@ async def recalculate_lead_score(
         dm_reason = "No relevant decision-maker identified yet."
         missing_evidence.append("Identified operational or finance decision-maker contact")
 
-    total_score = min(100, rep_pts + sys_pts + hire_pts + ind_pts + vol_pts + dm_pts)
-    priority = compute_priority(total_score, cfg)
+    # Apply transparent penalties from deduplicated negative evidence (already automated, competitor, API-first)
+    neg_items: List[Dict[str, Any]] = list(lead.negative_evidence or [])
+    seen_neg_cats: set[str] = set()
+    neg_penalty = 0
+    has_competitor_signal = False
+    for neg in neg_items:
+        cat = str(neg.get("category") or neg.get("phrase") or "")
+        if not cat or cat in seen_neg_cats:
+            continue
+        seen_neg_cats.add(cat)
+        neg_penalty += int(neg.get("penalty", 15))
+        if cat == "competitor_or_vendor":
+            has_competitor_signal = True
+
+    raw_total = min(100, rep_pts + sys_pts + hire_pts + ind_pts + vol_pts + dm_pts)
+    total_score = max(0, raw_total - neg_penalty)
+    # Prevent industry + contact alone (zero operational evidence) from qualifying as medium/high
+    has_operational_evidence = bool(rep_pts or sys_pts or hire_pts)
+    if not has_operational_evidence:
+        total_score = min(total_score, max(0, cfg.medium_priority_threshold - 1))
+
+    is_disqualified = lead.pipeline_stage == "disqualified"
+    strong_negative = has_competitor_signal or neg_penalty >= 25
+    priority = compute_priority(
+        total_score,
+        cfg,
+        is_disqualified=is_disqualified,
+        strong_negative=strong_negative,
+    )
 
     breakdown: Dict[str, Any] = {
         "repetitive_workflows": {"points": rep_pts, "max": cfg.weight_repetitive_workflows, "reason": rep_reason},
@@ -212,6 +257,16 @@ async def recalculate_lead_score(
         "industry_relevance": {"points": ind_pts, "max": cfg.weight_industry_relevance, "reason": ind_reason},
         "workflow_volume": {"points": vol_pts, "max": cfg.weight_workflow_volume, "reason": vol_reason},
         "decision_maker": {"points": dm_pts, "max": cfg.weight_decision_maker, "reason": dm_reason},
+        "negative_evidence": {
+            "penalty": -neg_penalty if neg_penalty else 0,
+            "count": len(seen_neg_cats),
+            "reason": (
+                f"Deducted {neg_penalty} pts based on {len(seen_neg_cats)} negative fit indicator(s)."
+                if neg_penalty
+                else "No negative fit indicators detected."
+            ),
+        },
+        "raw_total_before_penalty": raw_total,
         "signal_categories": sorted(categories),
     }
 
@@ -242,7 +297,9 @@ async def recalculate_lead_score(
     lead.missing_evidence = missing_evidence
 
     if lead.pipeline_stage in {"discovered", "research_pending", "research_completed"} and company.research_status == "completed":
-        if total_score >= cfg.medium_priority_threshold:
+        if strong_negative:
+            company.qualification_status = "unqualified"
+        elif total_score >= cfg.medium_priority_threshold and has_operational_evidence:
             lead.pipeline_stage = "qualified"
             company.qualification_status = "qualified"
         else:

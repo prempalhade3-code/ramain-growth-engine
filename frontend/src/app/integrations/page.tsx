@@ -153,16 +153,22 @@ export default function IntegrationsPage() {
                   </CardTitle>
                   <Badge
                     tone={
-                      item.status === "connected" ? "success" : item.status === "configured" ? "warning" : "outline"
+                      item.status === "verified" || item.status === "connected"
+                        ? "success"
+                        : item.status === "configured"
+                          ? "warning"
+                          : item.status === "error" || item.status === "blocked"
+                            ? "danger"
+                            : "outline"
                     }
                   >
-                    {item.status === "connected" ? (
-                      <span className="flex items-center gap-1">
-                        <CheckCircle2 className="h-3 w-3" /> Connected
+                    {item.status === "verified" || item.status === "connected" ? (
+                      <span className="flex items-center gap-1 capitalize">
+                        <CheckCircle2 className="h-3 w-3" /> {item.status}
                       </span>
                     ) : (
                       <span className="flex items-center gap-1">
-                        <XCircle className="h-3 w-3" /> {item.status}
+                        <XCircle className="h-3 w-3" /> {item.status.replace("_", " ")}
                       </span>
                     )}
                   </Badge>

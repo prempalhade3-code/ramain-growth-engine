@@ -97,6 +97,7 @@ async def _hydrate_leads_batch(db: AsyncSession, team_id: uuid.UUID, rows: List[
                 disqualification_reason=lead.disqualification_reason,
                 score_breakdown=lead.score_breakdown,
                 missing_evidence=lead.missing_evidence,
+                negative_evidence=list(lead.negative_evidence or []),
                 signal_count=int(sig_counts.get(company.id, 0)),
                 evidence_count=int(ev_counts.get(company.id, 0)),
                 primary_contact_name=primary.full_name if primary else None,

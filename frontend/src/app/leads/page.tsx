@@ -111,6 +111,7 @@ export default function LeadsPage() {
             <option value="high">High (75–100)</option>
             <option value="medium">Medium (50–74)</option>
             <option value="low">Low (&lt;50)</option>
+            <option value="unqualified">Unqualified</option>
           </Select>
         </div>
       }
@@ -173,7 +174,13 @@ export default function LeadsPage() {
                         <td className="py-2.5 pr-3">
                           <Badge
                             tone={
-                              lead.priority === "high" ? "success" : lead.priority === "medium" ? "warning" : "outline"
+                              lead.priority === "high"
+                                ? "success"
+                                : lead.priority === "medium"
+                                  ? "warning"
+                                  : lead.priority === "unqualified"
+                                    ? "danger"
+                                    : "outline"
                             }
                           >
                             {lead.priority}
@@ -217,6 +224,24 @@ export default function LeadsPage() {
                     ))}
                   </tbody>
                 </table>
+                <div className="mt-4 flex items-center justify-between text-xs text-muted-foreground">
+                  <span>
+                    Page {page} of {Math.max(1, Math.ceil((leadsPage.total || 0) / 25))}
+                  </span>
+                  <div className="flex gap-2">
+                    <Button size="sm" variant="outline" disabled={page <= 1} onClick={() => setPage((p) => p - 1)}>
+                      Previous
+                    </Button>
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      disabled={page * 25 >= (leadsPage.total || 0)}
+                      onClick={() => setPage((p) => p + 1)}
+                    >
+                      Next
+                    </Button>
+                  </div>
+                </div>
               </div>
             )}
           </CardContent>
@@ -240,15 +265,17 @@ export default function LeadsPage() {
               <div className="space-y-4 text-xs">
                 <div className="space-y-2">
                   {Object.entries(selectedLead.score_breakdown || {})
-                    .filter(([k]) => k !== "signal_categories")
+                    .filter(([k]) => k !== "signal_categories" && k !== "raw_total_before_penalty")
                     .map(([key, val]) => {
-                      const item = val as { points: number; max: number; reason: string };
+                      const item = val as { points?: number; max?: number; penalty?: number; reason?: string };
                       return (
                         <div key={key} className="rounded-md border border-border p-2.5">
                           <div className="flex justify-between font-medium">
                             <span className="capitalize">{key.replace(/_/g, " ")}</span>
                             <span>
-                              {item.points} / {item.max}
+                              {key === "negative_evidence"
+                                ? `${item.penalty ?? 0} pts`
+                                : `${item.points ?? 0} / ${item.max ?? 0}`}
                             </span>
                           </div>
                           <p className="mt-1 text-[11px] text-muted-foreground">{item.reason}</p>
@@ -256,6 +283,19 @@ export default function LeadsPage() {
                       );
                     })}
                 </div>
+
+                {selectedLead.negative_evidence && selectedLead.negative_evidence.length > 0 && (
+                  <div className="rounded-md border border-rose-200 bg-rose-50 p-3">
+                    <div className="font-semibold text-rose-800">Negative Fit Evidence</div>
+                    <ul className="mt-1 list-disc pl-4 text-[11px] text-rose-700">
+                      {selectedLead.negative_evidence.map((n, idx) => (
+                        <li key={idx}>
+                          {n.reason} {n.excerpt ? `("${n.excerpt}")` : ""}
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
 
                 {selectedLead.missing_evidence.length > 0 && (
                   <div className="rounded-md border border-amber-200 bg-amber-50 p-3">

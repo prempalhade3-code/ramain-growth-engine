@@ -19,7 +19,7 @@ import re
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import urljoin, urlparse
 from urllib.robotparser import RobotFileParser
 
@@ -32,6 +32,7 @@ from app.core.config import get_settings
 from app.core.logging import get_logger
 from app.core.url_safety import validate_public_http_url
 from app.models.company import Company, CompanySource, Evidence, OperationalSignal, ResearchJob
+from app.models.crm import Lead
 from app.services.contacts import create_contact_for_company
 from app.services.scoring import recalculate_lead_score
 
@@ -47,6 +48,74 @@ NEGATION_PATTERNS = re.compile(
     r"(manual|repetitive|re-?keying|data entry|spreadsheets?)\b",
     re.IGNORECASE,
 )
+
+MARKETING_NOISE_PATTERNS = re.compile(
+    r"\b(cookie policy|privacy policy|terms of (use|service)|all rights reserved|"
+    r"subscribe to our newsletter|accept cookies|manage preferences|follow us on|"
+    r"equal opportunity employer)\b",
+    re.IGNORECASE,
+)
+
+ATS_DOMAINS: Tuple[str, ...] = (
+    "myworkdayjobs.com",
+    "workday.com",
+    "greenhouse.io",
+    "boards.greenhouse.io",
+    "lever.co",
+    "jobs.lever.co",
+    "icims.com",
+    "bamboohr.com",
+    "paylocity.com",
+    "ultipro.com",
+    "adp.com",
+    "smartrecruiters.com",
+    "jobvite.com",
+)
+
+NEGATIVE_EVIDENCE_RULES: List[Tuple[str, str, str, int]] = [
+    (
+        "fully automated straight-through",
+        "Company publicly states workflows are already fully automated straight-through.",
+        "already_automated",
+        20,
+    ),
+    (
+        "100% straight-through processing",
+        "Company claims 100% straight-through processing, reducing manual UI automation need.",
+        "already_automated",
+        20,
+    ),
+    (
+        "api-first headless",
+        "Platform describes itself as API-first headless, indicating lower reliance on legacy UI portals.",
+        "api_first_stack",
+        12,
+    ),
+    (
+        "we are an ai automation platform",
+        "Entity appears to be an AI automation vendor rather than an operations buyer.",
+        "competitor_or_vendor",
+        30,
+    ),
+    (
+        "we build rpa software",
+        "Entity appears to build RPA/automation software (potential competitor/partner, not ICP buyer).",
+        "competitor_or_vendor",
+        30,
+    ),
+    (
+        "robotic process automation platform",
+        "Page positions the company as an RPA platform provider rather than an end-user operator.",
+        "competitor_or_vendor",
+        30,
+    ),
+    (
+        "autonomous ai employees",
+        "Direct competitor phrasing matching RamAIn's own product category.",
+        "competitor_or_vendor",
+        35,
+    ),
+]
 
 
 @dataclass
@@ -77,7 +146,11 @@ SIGNAL_RULES: List[PatternRule] = [
             "copy and paste",
             "repetitive administrative",
             "keying data",
+            "keying into",
+            "manual handoff",
             "back-office processing",
+            "compliance reporting",
+            "audit preparation",
         ],
         possible_problem="Public text mentions manual entry, keying, or reconciliation work; staff may perform repetitive computer-based tasks.",
         ramain_use_case="Deploy RamAIn AI employees to execute repetitive UI data entry, cross-checking, and reconciliation directly inside existing software.",
@@ -107,6 +180,8 @@ SIGNAL_RULES: List[PatternRule] = [
             "citrix",
             "portal login",
             "switching between",
+            "between portals",
+            "multiple legacy",
         ],
         possible_problem="Operations appear to span multiple external portals or legacy software lacking direct API integrations.",
         ramain_use_case="Use RamAIn computer-use agents to navigate broker, carrier, or vendor portals and transfer structured records without replacing legacy systems.",
@@ -118,6 +193,8 @@ SIGNAL_RULES: List[PatternRule] = [
         category="document_heavy_processes",
         phrases=[
             "claims processing",
+            "claims intake",
+            "policy administration",
             "acord form",
             "acord application",
             "policy application processing",
@@ -137,6 +214,8 @@ SIGNAL_RULES: List[PatternRule] = [
             "document extraction",
             "document processing",
             "loss run",
+            "pdf forms",
+            "email attachments",
         ],
         possible_problem="Document-heavy workflows (applications, claims, submissions, invoices, or loan files) may require repetitive extraction and re-entry.",
         ramain_use_case="Automate document intake, field extraction, and portal/ERP submission workflows with human-in-the-loop review.",
@@ -194,13 +273,37 @@ SIGNAL_RULES: List[PatternRule] = [
     ),
 ]
 
-CANDIDATE_PATHS = ["/careers", "/jobs", "/about", "/about-us", "/services", "/solutions", "/leadership", "/team", "/case-studies"]
+CANDIDATE_PATHS = [
+    "/careers",
+    "/jobs",
+    "/leadership",
+    "/our-team",
+    "/executive-leadership",
+    "/about",
+    "/about-us",
+    "/operations",
+    "/claims",
+    "/underwriting",
+    "/policy-administration",
+    "/finance",
+    "/accounts-payable",
+    "/compliance",
+    "/procurement",
+    "/investors",
+    "/annual-report",
+    "/technology",
+    "/services",
+    "/solutions",
+    "/case-studies",
+]
 
 TITLE_PATTERN = re.compile(
     r"\b(Chief Operating Officer|Chief Information Officer|Chief Technology Officer|Chief Executive Officer|"
     r"VP of Operations|Vice President of Operations|VP of Finance|Vice President of Finance|"
-    r"Head of Operations|Head of Underwriting|Head of Insurance Operations|"
-    r"Head of Accounts Payable|Head of Automation|Director of Operations|"
+    r"VP of Finance Operations|Director of Finance Operations|VP of Claims|Head of Claims|"
+    r"Head of Operations|Head of Business Operations|Head of Transformation|"
+    r"Head of Underwriting|Head of Insurance Operations|Head of Policy Administration|"
+    r"Head of Accounts Payable|Head of Automation|Head of Compliance|Director of Operations|"
     r"COO|CIO|CTO|CEO|Founder)\b",
     re.IGNORECASE,
 )
@@ -209,26 +312,231 @@ NON_NAME_WORDS = {
     "our", "your", "the", "team", "leadership", "about", "contact", "talk", "meet",
     "learn", "more", "view", "read", "company", "services", "solutions", "insurance",
     "careers", "blog", "news", "executive", "management", "board", "join", "message",
+    "privacy", "cookie", "terms", "global", "claims", "underwriting", "operations",
+    "finance", "group", "corp", "holdings", "partners", "solutions", "digital",
+    "customer", "client", "portal", "login", "support", "resources", "insights",
+    "explore", "discover", "request", "schedule", "download", "submit", "copyright",
 }
 
 
 def classify_page_type(url: str) -> str:
     path = urlparse(url).path.lower()
-    if path in {"", "/"}:
+    if path in {"", "/", "/us-en", "/us-en/", "/en-us", "/en-us/", "/en", "/en/"}:
         return "homepage"
-    if "career" in path or "job" in path:
+    if "career" in path or "job" in path or "open-role" in path:
         return "careers"
     if "case" in path or "customer" in path:
         return "case_study"
-    if "leader" in path or "team" in path or "executive" in path:
+    if "leader" in path or "team" in path or "executive" in path or "our-people" in path:
         return "leadership"
-    if "about" in path:
+    if "claim" in path:
+        return "claims"
+    if "underwrit" in path:
+        return "underwriting"
+    if "operation" in path or "policy-admin" in path:
+        return "operations"
+    if "finance" in path or "accounts-payable" in path or "billing" in path:
+        return "finance"
+    if "compliance" in path:
+        return "compliance"
+    if "procurement" in path:
+        return "procurement"
+    if "investor" in path or "annual-report" in path:
+        return "investors"
+    if "tech" in path or "platform" in path:
+        return "technology"
+    if "about" in path or "who-we-are" in path:
         return "about"
-    if "service" in path or "solution" in path or "platform" in path:
+    if "service" in path or "solution" in path:
         return "services"
     if "doc" in path or "help" in path:
         return "docs"
     return "general"
+
+
+def _is_valid_person_name(candidate: str) -> bool:
+    clean = " ".join(candidate.strip().split())
+    words = clean.split()
+    if not (2 <= len(words) <= 3):
+        return False
+    if any(w.lower().strip(".,") in NON_NAME_WORDS for w in words):
+        return False
+    return all(w[0].isupper() and w.replace(".", "").replace("-", "").replace("'", "").isalpha() for w in words)
+
+
+def extract_jsonld_artifacts(html: str) -> Dict[str, Any]:
+    """Parse structured schema.org JSON-LD blocks for Organization, Person, and JobPosting facts."""
+    soup = BeautifulSoup(html, "lxml")
+    org_info: Dict[str, Any] = {}
+    people: List[Tuple[str, str]] = []
+    job_postings: List[Dict[str, Any]] = []
+
+    def walk(node: Any) -> None:
+        if isinstance(node, list):
+            for el in node:
+                walk(el)
+            return
+        if not isinstance(node, dict):
+            return
+        if "@graph" in node:
+            walk(node["@graph"])
+        raw_type = node.get("@type")
+        types = raw_type if isinstance(raw_type, list) else ([raw_type] if raw_type else [])
+        types_low = {str(t).lower() for t in types}
+
+        if any(t in types_low for t in ("organization", "insuranceagency", "corporation", "financialservice")):
+            if node.get("description") and not org_info.get("description"):
+                org_info["description"] = str(node["description"]).strip()[:600]
+            num_emp = node.get("numberOfEmployees")
+            if isinstance(num_emp, dict):
+                num_emp = num_emp.get("value")
+            if num_emp and not org_info.get("employee_count"):
+                try:
+                    val = int(str(num_emp).replace(",", "").strip())
+                    if 1 <= val <= 2_000_000:
+                        org_info["employee_count"] = val
+                except ValueError:
+                    pass
+
+        if "person" in types_low:
+            name = str(node.get("name") or "").strip()
+            job_title = str(node.get("jobTitle") or "").strip()
+            if name and job_title and _is_valid_person_name(name):
+                match = TITLE_PATTERN.search(job_title)
+                if match:
+                    people.append((name, match.group(0)))
+
+        if "jobposting" in types_low:
+            title = str(node.get("title") or "").strip()
+            raw_desc = str(node.get("description") or "").strip()
+            if raw_desc:
+                desc_text = BeautifulSoup(raw_desc, "lxml").get_text(separator=". ")
+                desc_clean = re.sub(r"\s+", " ", desc_text).strip()
+                sents = [
+                    p.strip()
+                    for p in re.split(r"(?<=[.!?])\s+", desc_clean)
+                    if 25 <= len(p.strip()) <= 450
+                ]
+                if title:
+                    sents.insert(0, f"Open role: {title}")
+                job_postings.append({"title": title, "sentences": sents})
+
+    for script in soup.find_all("script", attrs={"type": re.compile("ld\\+json", re.I)}):
+        raw = script.string or script.get_text() or ""
+        if not raw.strip():
+            continue
+        try:
+            walk(json.loads(raw))
+        except Exception:
+            continue
+
+    return {"organization": org_info, "people": people, "job_postings": job_postings}
+
+
+def detect_ats_links(base_url: str, html: str) -> List[Tuple[str, str]]:
+    """Detect publicly linked external ATS job boards (do NOT bypass auth/CAPTCHAs)."""
+    soup = BeautifulSoup(html, "lxml")
+    found: List[Tuple[str, str]] = []
+    seen = set()
+    for a in soup.find_all("a", href=True):
+        full = urljoin(base_url, a["href"].strip()).split("#")[0]
+        host = urlparse(full).netloc.lower()
+        for ats_host in ATS_DOMAINS:
+            if ats_host in host and full not in seen:
+                seen.add(full)
+                found.append((ats_host, full))
+                break
+        if len(found) >= 3:
+            break
+    return found
+
+
+def detect_negative_evidence(sentences: List[str], source_url: str) -> List[Dict[str, Any]]:
+    """Identify explicit public phrasing reducing RamAIn fit (already automated, competitor, API-first)."""
+    findings: List[Dict[str, Any]] = []
+    seen_categories: set[str] = set()
+    for sentence in sentences:
+        low = sentence.lower()
+        for phrase, reason, category, penalty in NEGATIVE_EVIDENCE_RULES:
+            if category in seen_categories:
+                continue
+            if phrase in low:
+                seen_categories.add(category)
+                findings.append(
+                    {
+                        "phrase": phrase,
+                        "category": category,
+                        "reason": reason,
+                        "penalty": penalty,
+                        "excerpt": sentence[:300],
+                        "source_url": source_url,
+                    }
+                )
+    return findings
+
+
+def _needs_js_rendering(html: str, sentences: List[str]) -> bool:
+    """Detect SPA shells or empty static HTML where Playwright rendering may uncover public text."""
+    low = html.lower()
+    spa_markers = ("__next_data__", 'id="root"', 'id="__next"', 'id="app"', "enable javascript")
+    has_spa_shell = any(marker in low for marker in spa_markers)
+    return len(sentences) < 3 or (has_spa_shell and len(sentences) < 6)
+
+
+async def _render_with_playwright(
+    url: str,
+    timeout_ms: int = 12000,
+    user_agent: str = "",
+    executable_path: str = "",
+    allow_localhost: bool = False,
+) -> Optional[Tuple[str, str]]:
+    """Optional Playwright JS-rendering fallback for permitted public pages."""
+    validate_public_http_url(url, allow_localhost=allow_localhost)
+    if "linkedin.com" in urlparse(url).netloc.lower():
+        raise PermissionError("LinkedIn URLs are not permitted")
+    try:
+        from playwright.async_api import async_playwright
+    except ImportError:
+        logger.warning("Playwright requested but package is not installed.")
+        return None
+
+    async with async_playwright() as p:
+        launch_kwargs: Dict[str, Any] = {
+            "headless": True,
+            "args": ["--no-sandbox", "--disable-dev-shm-usage"],
+        }
+        if executable_path:
+            launch_kwargs["executable_path"] = executable_path
+        browser = await p.chromium.launch(**launch_kwargs)
+        try:
+            context = await browser.new_context(
+                user_agent=user_agent or get_settings().research_user_agent,
+                java_script_enabled=True,
+            )
+            page = await context.new_page()
+
+            async def _route_filter(route):
+                req_url = route.request.url
+                if "linkedin.com" in urlparse(req_url).netloc.lower():
+                    await route.abort()
+                    return
+                if route.request.resource_type in {"image", "media", "font"}:
+                    await route.abort()
+                    return
+                await route.continue_()
+
+            await page.route("**/*", _route_filter)
+            await page.goto(url, wait_until="networkidle", timeout=timeout_ms)
+            final_url = page.url
+            validate_public_http_url(final_url, allow_localhost=allow_localhost)
+            if "linkedin.com" in urlparse(final_url).netloc.lower():
+                raise PermissionError("Redirect to LinkedIn is not permitted")
+            rendered_html = await page.content()
+            if len(rendered_html.encode("utf-8")) > MAX_RESPONSE_BYTES:
+                rendered_html = rendered_html[:MAX_RESPONSE_BYTES]
+            return final_url, rendered_html
+        finally:
+            await browser.close()
 
 
 def extract_clean_sentences(html: str) -> Tuple[str, List[str]]:
@@ -273,13 +581,20 @@ def discover_internal_links(base_url: str, html: str, limit: int = 5) -> List[st
         if full in seen:
             continue
         p_low = parsed.path.lower()
-        if any(t in p_low for t in ("career", "job", "open-role")):
+        if any(t in p_low for t in ("career", "job", "open-role", "join-us", "work-with-us")):
             seen.add(full)
             priority_buckets[0].append(full)
-        elif any(t in p_low for t in ("leader", "team", "executive", "about")):
+        elif any(t in p_low for t in ("leader", "team", "executive", "about", "our-people", "who-we-are")):
             seen.add(full)
             priority_buckets[1].append(full)
-        elif any(t in p_low for t in ("service", "solution", "case", "claims", "underwriting", "operations")):
+        elif any(
+            t in p_low
+            for t in (
+                "operation", "claim", "underwrit", "policy-admin", "finance",
+                "accounts-payable", "compliance", "procurement", "investor",
+                "annual-report", "tech", "service", "solution", "case",
+            )
+        ):
             seen.add(full)
             priority_buckets[2].append(full)
 
@@ -302,13 +617,43 @@ def discover_internal_links(base_url: str, html: str, limit: int = 5) -> List[st
 
 
 def extract_public_leadership_contacts(html: str) -> List[Tuple[str, str]]:
-    """Extract explicitly published (name, title) pairs from leaf blocks on company leadership pages."""
+    """Extract explicitly published (name, title) pairs via JSON-LD, heading+sibling cards, and leaf blocks."""
     soup = BeautifulSoup(html, "lxml")
     results: List[Tuple[str, str]] = []
     seen = set()
 
+    def _add(name_cand: str, title_cand: str) -> None:
+        if len(results) >= 10:
+            return
+        clean_name = " ".join(name_cand.strip().split())
+        if not _is_valid_person_name(clean_name):
+            return
+        key = (clean_name.lower(), title_cand.lower())
+        if key not in seen:
+            seen.add(key)
+            results.append((clean_name, title_cand))
+
+    # 1. JSON-LD Person schema (highest precision)
+    for name, title in extract_jsonld_artifacts(html)["people"]:
+        _add(name, title)
+
+    # 2. Adjacent heading + title sibling cards (e.g., <h3>Jane Doe</h3><p>Chief Operating Officer</p>)
+    for heading in soup.find_all(["h2", "h3", "h4", "strong"]):
+        name_cand = re.sub(r"\s+", " ", heading.get_text(" ", strip=True))
+        if not _is_valid_person_name(name_cand):
+            continue
+        sib = heading.find_next_sibling(["p", "span", "div", "em"])
+        if sib is None:
+            continue
+        sib_text = re.sub(r"\s+", " ", sib.get_text(" ", strip=True))
+        if len(sib_text) > 120:
+            continue
+        match = TITLE_PATTERN.search(sib_text)
+        if match:
+            _add(name_cand, match.group(0))
+
+    # 3. Delimited leaf blocks (e.g., <div>Jane Doe | VP of Operations</div>)
     for block in soup.find_all(["div", "li", "article", "p"]):
-        # Skip broad parent containers that wrap multiple child cards
         if block.find(["article", "li"]) is not None:
             continue
         text = re.sub(r"\s+", " ", block.get_text(" | ", strip=True))
@@ -320,21 +665,7 @@ def extract_public_leadership_contacts(html: str) -> List[Tuple[str, str]]:
         segments = [seg.strip() for seg in text.split("|") if seg.strip()]
         if len(segments) < 2:
             continue
-        name_cand = segments[0]
-        words = name_cand.split()
-        if not (2 <= len(words) <= 3):
-            continue
-        if any(w.lower().strip(".,") in NON_NAME_WORDS for w in words):
-            continue
-        if not all(w[0].isupper() and w.replace(".", "").replace("-", "").isalpha() for w in words):
-            continue
-        title_cand = match.group(0)
-        key = (name_cand.lower(), title_cand.lower())
-        if key not in seen:
-            seen.add(key)
-            results.append((name_cand, title_cand))
-        if len(results) >= 5:
-            break
+        _add(segments[0], match.group(0))
 
     return results
 
@@ -390,14 +721,14 @@ def analyze_sentences_for_signals(
     used_categories_for_page = set()
 
     for sentence in sentences:
-        if NEGATION_PATTERNS.search(sentence):
+        if NEGATION_PATTERNS.search(sentence) or MARKETING_NOISE_PATTERNS.search(sentence):
             continue
         low = sentence.lower()
         for rule in SIGNAL_RULES:
             if rule.category in used_categories_for_page:
                 continue
-            # Operational hiring phrases are meaningful on careers/jobs/manual/docs pages, not homepage brand slogans
-            if rule.category == "operational_hiring" and page_type in {"homepage", "about", "services"}:
+            # Operational hiring phrases are meaningful ONLY on careers/jobs/docs/manual pages (not brand/solution pages)
+            if rule.category == "operational_hiring" and page_type not in {"careers", "docs", "manual"}:
                 continue
             hit = next((kw for kw in rule.phrases if kw in low), None)
             if hit:
@@ -504,8 +835,15 @@ async def run_company_research(
     evidence_created = 0
     signals_created = 0
     observed_excerpts: List[str] = []
+    negative_evidence_found: List[Dict[str, Any]] = []
+    seen_negative_cats: set[str] = set()
+    detected_ats: List[Tuple[str, str]] = []
     crawled_page_types = set()
     visited_urls = set()
+
+    job.progress_pct = 5
+    job.current_step = "Validating URL & robots.txt"
+    await db.flush()
 
     try:
         validate_public_http_url(company.website, allow_localhost=False)
@@ -522,28 +860,76 @@ async def run_company_research(
                     raise PermissionError(f"robots.txt disallows crawling {company.website}")
 
             urls_to_visit: List[str] = [company.website]
+            job.progress_pct = 10
+            job.current_step = "Fetching homepage"
+            await db.flush()
+
             home_resp = await _safe_get_html(client, company.website)
             if home_resp is None:
                 raise ConnectionError(f"Unable to fetch valid HTML response from {company.website}")
             if home_resp.status_code in {401, 403}:
                 raise PermissionError(f"Access restricted (HTTP {home_resp.status_code}) on {company.website}")
 
+            home_html = home_resp.text
+            home_url = str(home_resp.url)
+            home_method = "http_bs4"
+            if (
+                settings.research_enable_playwright
+                and home_resp.status_code < 400
+                and "text/html" in home_resp.headers.get("content-type", "")
+            ):
+                _, tmp_sents = extract_clean_sentences(home_html)
+                if _needs_js_rendering(home_html, tmp_sents):
+                    rendered = await _render_with_playwright(
+                        home_url,
+                        timeout_ms=settings.research_request_timeout_seconds * 1000,
+                        user_agent=settings.research_user_agent,
+                        executable_path=settings.playwright_chromium_executable_path,
+                    )
+                    if rendered is not None:
+                        home_url, home_html = rendered
+                        home_method = "playwright_js"
+
             if home_resp.status_code < 400 and "text/html" in home_resp.headers.get("content-type", ""):
                 discovered = discover_internal_links(
-                    str(home_resp.url),
-                    home_resp.text,
+                    home_url,
+                    home_html,
                     limit=max(0, settings.research_max_pages_per_company - 1),
                 )
                 urls_to_visit.extend(discovered)
 
-            for idx, url in enumerate(urls_to_visit[: settings.research_max_pages_per_company]):
+            target_list = urls_to_visit[: settings.research_max_pages_per_company]
+            total_targets = max(1, len(target_list))
+
+            for idx, url in enumerate(target_list):
+                await db.refresh(job, attribute_names=["cancelled_at"])
+                if job.cancelled_at is not None:
+                    job.status = "cancelled"
+                    job.current_step = "Cancelled by user"
+                    job.pages_crawled = pages_crawled
+                    job.evidence_found = evidence_created
+                    job.signals_found = signals_created
+                    job.completed_at = datetime.now(timezone.utc)
+                    company.research_status = "pending"
+                    await db.flush()
+                    return job
+
                 norm_target = url.rstrip("/")
                 if norm_target in visited_urls:
                     continue
                 visited_urls.add(norm_target)
 
+                job.progress_pct = min(85, 15 + int((idx / total_targets) * 70))
+                job.current_step = f"Scanning page {idx + 1}/{total_targets}"
+                await db.flush()
+
+                page_method = "http_bs4"
                 if idx == 0:
-                    resp = home_resp
+                    resp_url = home_url
+                    html_body = home_html
+                    page_method = home_method
+                    if home_resp.status_code >= 400 or "text/html" not in home_resp.headers.get("content-type", ""):
+                        continue
                 else:
                     if rp is not None and not rp.can_fetch(settings.research_user_agent, url):
                         continue
@@ -553,29 +939,76 @@ async def run_company_research(
                         continue
                     if resp is None:
                         continue
+                    if resp.status_code >= 400 or "text/html" not in resp.headers.get("content-type", ""):
+                        continue
+                    resp_url = str(resp.url)
+                    html_body = resp.text
 
-                final_url = str(resp.url).rstrip("/")
+                final_url = resp_url.rstrip("/")
                 if idx > 0 and final_url != norm_target and final_url in visited_urls:
                     continue
                 visited_urls.add(final_url)
 
-                if resp.status_code >= 400 or "text/html" not in resp.headers.get("content-type", ""):
-                    continue
+                page_title, sentences = extract_clean_sentences(html_body)
+                if idx > 0 and settings.research_enable_playwright and _needs_js_rendering(html_body, sentences):
+                    try:
+                        rendered = await _render_with_playwright(
+                            resp_url,
+                            timeout_ms=settings.research_request_timeout_seconds * 1000,
+                            user_agent=settings.research_user_agent,
+                            executable_path=settings.playwright_chromium_executable_path,
+                        )
+                        if rendered is not None:
+                            resp_url, html_body = rendered
+                            page_method = "playwright_js"
+                            page_title, sentences = extract_clean_sentences(html_body)
+                    except (PermissionError, ValueError, Exception) as exc:
+                        logger.warning(f"Playwright fallback skipped for {resp_url}: {exc}")
 
                 pages_crawled += 1
-                page_type = classify_page_type(final_url)
+                page_type = classify_page_type(resp_url.rstrip("/"))
                 crawled_page_types.add(page_type)
-                page_title, sentences = extract_clean_sentences(resp.text)
+
+                # JSON-LD structured facts (Organization, JobPosting, Person)
+                jsonld = extract_jsonld_artifacts(html_body)
+                org_meta = jsonld.get("organization") or {}
+                if org_meta.get("description") and not company.description:
+                    company.description = str(org_meta["description"])[:600]
+                if org_meta.get("employee_count") and not company.employee_count:
+                    company.employee_count = int(org_meta["employee_count"])
 
                 if page_type == "homepage" and not company.description and sentences:
                     company.description = " ".join(sentences[:2])[:600]
+
+                # Detect linked public ATS job boards (informational only; never bypass auth)
+                for ats_host, ats_url in detect_ats_links(resp_url, html_body):
+                    if all(existing_url != ats_url for _, existing_url in detected_ats):
+                        detected_ats.append((ats_host, ats_url))
+                        existing_ats_src = (
+                            await db.execute(
+                                select(CompanySource.id).where(
+                                    CompanySource.company_id == company.id,
+                                    CompanySource.url == ats_url,
+                                )
+                            )
+                        ).scalar_one_or_none()
+                        if existing_ats_src is None:
+                            db.add(
+                                CompanySource(
+                                    team_id=team_id,
+                                    company_id=company.id,
+                                    source_type="ats_job_board",
+                                    url=ats_url,
+                                    title=f"External ATS ({ats_host})",
+                                )
+                            )
 
                 # Deduplicate CompanySource by (company_id, url)
                 existing_src = (
                     await db.execute(
                         select(CompanySource.id).where(
                             CompanySource.company_id == company.id,
-                            CompanySource.url == str(resp.url),
+                            CompanySource.url == resp_url,
                         )
                     )
                 ).scalar_one_or_none()
@@ -585,30 +1018,52 @@ async def run_company_research(
                             team_id=team_id,
                             company_id=company.id,
                             source_type=page_type,
-                            url=str(resp.url),
-                            title=page_title or page_type.title(),
+                            url=resp_url,
+                            title=(page_title or page_type.title())[:300],
                         )
                     )
 
-                # Extract public leadership contacts if explicitly published on leadership/about page
-                if page_type in {"leadership", "about"}:
-                    for full_name, job_title in extract_public_leadership_contacts(resp.text):
+                # Extract public leadership contacts from leadership/about/operations pages (or JSON-LD Person anywhere)
+                if page_type in {"leadership", "about", "homepage"}:
+                    extracted_people = (
+                        extract_public_leadership_contacts(html_body)
+                        if page_type in {"leadership", "about"}
+                        else jsonld.get("people", [])
+                    )
+                    for full_name, job_title in extracted_people:
                         await create_contact_for_company(
                             db=db,
                             team_id=team_id,
                             company_id=company.id,
                             full_name=full_name,
                             job_title=job_title,
-                            public_profile_url=str(resp.url),
+                            public_profile_url=resp_url,
                             data_source="company_website",
                             verification_status="source_verified",
                             relevance="primary",
                             actor_user_id=actor_user_id,
                         )
 
-                matched = analyze_sentences_for_signals(sentences, str(resp.url), page_type)
-                now = datetime.now(timezone.utc)
+                # Negative evidence check (deduplicated per category)
+                for neg in detect_negative_evidence(sentences, resp_url):
+                    if neg["category"] not in seen_negative_cats:
+                        seen_negative_cats.add(neg["category"])
+                        negative_evidence_found.append(neg)
 
+                # Analyze body sentences + JSON-LD JobPosting descriptions
+                matched = analyze_sentences_for_signals(sentences, resp_url, page_type)
+                for m in matched:
+                    m["extraction_method"] = page_method
+                    m["page_title"] = (page_title or page_type.title())[:300]
+
+                for jp in jsonld.get("job_postings") or []:
+                    jp_matches = analyze_sentences_for_signals(jp["sentences"], resp_url, "careers")
+                    for m in jp_matches:
+                        m["extraction_method"] = "jsonld_job_posting"
+                        m["page_title"] = (jp.get("title") or page_title or "Job Posting")[:300]
+                        matched.append(m)
+
+                now = datetime.now(timezone.utc)
                 for item in matched:
                     excerpt = str(item["excerpt"])
                     observed_excerpts.append(excerpt)
@@ -627,10 +1082,12 @@ async def run_company_research(
                             company_id=company.id,
                             research_job_id=job.id,
                             source_url=str(item["source_url"]),
+                            page_title=str(item.get("page_title") or "")[:300] or None,
                             page_type=str(item["page_type"]),
                             observed_fact=str(item["observed_fact"]),
                             excerpt=excerpt,
-                            extraction_method="http_bs4",
+                            extraction_method=str(item.get("extraction_method") or page_method),
+                            verification_status="observed",
                             content_hash=content_hash,
                             observed_at=now,
                         )
@@ -667,6 +1124,10 @@ async def run_company_research(
                         )
                         signals_created += 1
 
+        job.progress_pct = 90
+        job.current_step = "Synthesizing signals & scoring"
+        await db.flush()
+
         # Optional LLM synthesis when OPENAI_API_KEY is explicitly configured
         llm_items = await _optional_llm_synthesis(company.name, observed_excerpts)
         if llm_items:
@@ -693,14 +1154,30 @@ async def run_company_research(
         missing_info: List[str] = []
         if "careers" not in crawled_page_types:
             missing_info.append("No accessible public careers/jobs page found to assess operational hiring.")
+        if detected_ats:
+            ats_hosts = ", ".join(sorted({h for h, _ in detected_ats}))
+            missing_info.append(
+                f"External ATS job board(s) linked ({ats_hosts}); review open operations/claims roles manually or enable Playwright."
+            )
         if pages_crawled == 0:
             missing_info.append("No HTML pages could be fetched (site may require JS rendering, block bots, or be offline).")
         if signals_created == 0 and evidence_created == 0:
             missing_info.append("No explicit mentions of portals, manual entry, or document queues found on crawled public pages.")
 
+        # Persist deduplicated negative evidence on Lead before rescoring
+        lead_res = await db.execute(select(Lead).where(Lead.company_id == company.id, Lead.team_id == team_id))
+        lead = lead_res.scalar_one_or_none()
+        if lead is None:
+            lead = Lead(team_id=team_id, company_id=company.id, pipeline_stage="discovered")
+            db.add(lead)
+            await db.flush()
+        lead.negative_evidence = negative_evidence_found
+
         company.research_status = "completed"
         company.last_researched_at = datetime.now(timezone.utc)
         job.status = "completed"
+        job.progress_pct = 100
+        job.current_step = "Completed"
         job.pages_crawled = pages_crawled
         job.evidence_found = evidence_created
         job.signals_found = signals_created
@@ -714,6 +1191,7 @@ async def run_company_research(
     except Exception as exc:
         company.research_status = "failed"
         job.status = "failed"
+        job.current_step = "Failed"
         job.pages_crawled = pages_crawled
         job.error_message = str(exc)
         job.completed_at = datetime.now(timezone.utc)

@@ -44,6 +44,24 @@ export default function ResearchIndexPage() {
     },
   });
 
+  const cancelJob = useMutation({
+    mutationFn: (jobId: string) => apiFetch<ResearchJob>(`/research/jobs/${jobId}/cancel`, { method: "POST" }),
+    onSuccess: () => {
+      setBanner("Research job cancelled.");
+      qc.invalidateQueries({ queryKey: ["research-jobs"] });
+      qc.invalidateQueries({ queryKey: ["companies-research"] });
+    },
+  });
+
+  const retryJob = useMutation({
+    mutationFn: (jobId: string) => apiFetch<ResearchJob>(`/research/jobs/${jobId}/retry`, { method: "POST" }),
+    onSuccess: () => {
+      setBanner("Research job re-queued for durable worker.");
+      qc.invalidateQueries({ queryKey: ["research-jobs"] });
+      qc.invalidateQueries({ queryKey: ["companies-research"] });
+    },
+  });
+
   return (
     <AppShell
       title="Company Research & Problem Intelligence"
@@ -158,9 +176,32 @@ export default function ResearchIndexPage() {
                       </Badge>
                     </div>
                     <div className="mt-1 text-[11px] text-muted-foreground">
-                      Pages: {job.pages_crawled} · Evidence: {job.evidence_found} · Signals: {job.signals_found}
+                      Pages: {job.pages_crawled} · Evidence: {job.evidence_found} · Signals: {job.signals_found} · Attempt {job.attempts ?? 1}/{job.max_attempts ?? 3}
                     </div>
+                    {(job.status === "queued" || job.status === "running") && (
+                      <div className="mt-1.5 space-y-1">
+                        <div className="h-1.5 w-full overflow-hidden rounded bg-muted">
+                          <div
+                            className="h-full bg-primary transition-all"
+                            style={{ width: `${Math.min(100, Math.max(0, job.progress_pct ?? 0))}%` }}
+                          />
+                        </div>
+                        <div className="flex items-center justify-between text-[10px] text-muted-foreground">
+                          <span>{job.current_step || job.status}</span>
+                          <Button size="sm" variant="ghost" onClick={() => cancelJob.mutate(job.id)}>
+                            Cancel
+                          </Button>
+                        </div>
+                      </div>
+                    )}
                     {job.error_message && <div className="mt-1 text-[11px] text-rose-600">{job.error_message}</div>}
+                    {(job.status === "failed" || job.status === "cancelled") && (
+                      <div className="mt-1.5">
+                        <Button size="sm" variant="outline" onClick={() => retryJob.mutate(job.id)}>
+                          Retry
+                        </Button>
+                      </div>
+                    )}
                   </div>
                 ))
               )}

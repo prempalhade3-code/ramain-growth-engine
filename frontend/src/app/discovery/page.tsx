@@ -25,7 +25,7 @@ export default function DiscoveryPage() {
   const qc = useQueryClient();
   const [search, setSearch] = useState("");
   const [industryFilter, setIndustryFilter] = useState("");
-  const [activeTab, setActiveTab] = useState<"url" | "csv" | "manual" | "apollo">("url");
+  const [activeTab, setActiveTab] = useState<"url" | "csv" | "manual" | "sec_edgar" | "apollo">("url");
   const [feedback, setFeedback] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
@@ -40,9 +40,16 @@ export default function DiscoveryPage() {
   const [manualWebsite, setManualWebsite] = useState("");
   const [manualSize, setManualSize] = useState("51-200");
 
-  // Apollo search
-  const [apolloKeywords, setApolloKeywords] = useState("insurance,claims,underwriting");
-  const [apolloResults, setApolloResults] = useState<Array<Record<string, unknown>>>([]);
+  // External discovery (Apollo / SEC EDGAR)
+  const [searchKeywords, setSearchKeywords] = useState("insurance,claims,underwriting");
+  const [searchDomain, setSearchDomain] = useState("");
+  const [searchEmployeeRange, setSearchEmployeeRange] = useState("");
+  const [searchPage, setSearchPage] = useState(1);
+  const [searchPagination, setSearchPagination] = useState<{ total_entries?: number; total_pages?: number; page?: number } | null>(null);
+  const [searchSource, setSearchSource] = useState<"apollo" | "sec_edgar">("sec_edgar");
+  const [externalResults, setExternalResults] = useState<Array<Record<string, unknown>>>([]);
+  const [selectedIndexes, setSelectedIndexes] = useState<number[]>([]);
+  const [customWebsites, setCustomWebsites] = useState<Record<number, string>>({});
   const [page, setPage] = useState(1);
 
   const { data: companiesPage, isLoading } = useQuery({
@@ -137,28 +144,83 @@ export default function DiscoveryPage() {
     onError: (err: Error) => setErrorMsg(err.message),
   });
 
-  const apolloImportMutation = useMutation({
-    mutationFn: (org: Record<string, unknown>) =>
-      apiFetch<Company>("/companies", {
+  const externalImportOne = useMutation({
+    mutationFn: ({ org, idx, src }: { org: Record<string, unknown>; idx: number; src: "apollo" | "sec_edgar" }) => {
+      const site = customWebsites[idx] || (org.website ? String(org.website) : "");
+      if (!site.trim()) {
+        throw new Error("Please enter the company's verified official website URL before importing.");
+      }
+      return apiFetch<Company>("/companies", {
         method: "POST",
         body: JSON.stringify({
           name: String(org.name || org.domain || ""),
-          website: String(org.website || ""),
+          website: site.trim(),
           industry: String(org.industry || importIndustry),
+          sub_industry: org.sub_industry ? String(org.sub_industry) : undefined,
           country: String(org.country || importCountry),
           location: org.location ? String(org.location) : undefined,
           description: org.description ? String(org.description) : undefined,
           employee_count: typeof org.employee_count === "number" ? org.employee_count : undefined,
           apollo_org_id: org.apollo_org_id ? String(org.apollo_org_id) : undefined,
-          discovery_source: "apollo",
+          source_url: org.filing_url ? String(org.filing_url) : undefined,
+          discovery_source: src,
         }),
-      }),
-    onSuccess: (comp) => {
+      });
+    },
+    onSuccess: (comp, vars) => {
       setErrorMsg(null);
-      setFeedback(`Imported ${comp.name} (${comp.domain}) from Apollo.`);
-      setApolloResults((prev) =>
-        prev.map((r) => (r.domain === comp.domain ? { ...r, already_imported: true } : r))
+      setFeedback(`Imported ${comp.name} (${comp.domain}) from ${vars.src === "sec_edgar" ? "SEC EDGAR" : "Apollo"}.`);
+      setExternalResults((prev) =>
+        prev.map((r, i) => (i === vars.idx ? { ...r, already_imported: true } : r))
       );
+      setSelectedIndexes((prev) => prev.filter((i) => i !== vars.idx));
+      qc.invalidateQueries({ queryKey: ["companies"] });
+      qc.invalidateQueries({ queryKey: ["discovery-history"] });
+    },
+    onError: (err: Error) => setErrorMsg(err.message),
+  });
+
+  const bulkImportMutation = useMutation({
+    mutationFn: (src: "apollo" | "sec_edgar") => {
+      const items = selectedIndexes
+        .map((idx) => {
+          const org = externalResults[idx];
+          if (!org || org.already_imported) return null;
+          const site = customWebsites[idx] || (org.website ? String(org.website) : "");
+          if (!site.trim()) return null;
+          return {
+            name: String(org.name || site),
+            website: site.trim(),
+            industry: String(org.industry || importIndustry),
+            sub_industry: org.sub_industry ? String(org.sub_industry) : undefined,
+            country: String(org.country || importCountry),
+            location: org.location ? String(org.location) : undefined,
+            description: org.description ? String(org.description) : undefined,
+            employee_count: typeof org.employee_count === "number" ? org.employee_count : undefined,
+            apollo_org_id: org.apollo_org_id ? String(org.apollo_org_id) : undefined,
+            source_url: org.filing_url ? String(org.filing_url) : undefined,
+            discovery_source: src,
+          };
+        })
+        .filter((x): x is NonNullable<typeof x> => Boolean(x));
+      if (items.length === 0) {
+        throw new Error("Select at least one company with a verified website URL to import.");
+      }
+      return apiFetch<{ imported_count: number; duplicate_count: number; error_count: number; errors: string[] }>(
+        "/companies/bulk-import",
+        {
+          method: "POST",
+          body: JSON.stringify({ items, trigger_research: autoResearch }),
+        }
+      );
+    },
+    onSuccess: (res) => {
+      setErrorMsg(res.errors.length ? res.errors.join("; ") : null);
+      setFeedback(`Bulk import complete: ${res.imported_count} imported, ${res.duplicate_count} duplicates skipped.`);
+      setExternalResults((prev) =>
+        prev.map((r, i) => (selectedIndexes.includes(i) ? { ...r, already_imported: true } : r))
+      );
+      setSelectedIndexes([]);
       qc.invalidateQueries({ queryKey: ["companies"] });
       qc.invalidateQueries({ queryKey: ["discovery-history"] });
     },
@@ -174,20 +236,34 @@ export default function DiscoveryPage() {
     onError: (err: Error) => setErrorMsg(err.message),
   });
 
-  const apolloSearchMutation = useMutation({
-    mutationFn: () =>
-      apiFetch<{ results: Array<Record<string, unknown>>; message: string }>("/discovery/search", {
+  const externalSearchMutation = useMutation({
+    mutationFn: ({ source, targetPage }: { source: "apollo" | "sec_edgar"; targetPage: number }) =>
+      apiFetch<{
+        source: string;
+        results: Array<Record<string, unknown>>;
+        pagination?: { total_entries?: number; total_pages?: number; page?: number };
+        message: string;
+      }>("/discovery/search", {
         method: "POST",
         body: JSON.stringify({
-          source: "apollo",
+          source,
           industry: importIndustry,
           country: importCountry,
-          keywords: apolloKeywords.split(",").map((k) => k.trim()).filter(Boolean),
+          keywords: searchKeywords.split(",").map((k) => k.trim()).filter(Boolean),
+          domain: searchDomain.trim() || undefined,
+          employee_range: searchEmployeeRange || undefined,
+          page: targetPage,
+          per_page: 15,
         }),
       }),
-    onSuccess: (res) => {
+    onSuccess: (res, vars) => {
       setErrorMsg(null);
-      setApolloResults(res.results || []);
+      setSearchSource(vars.source);
+      setSearchPage(vars.targetPage);
+      setExternalResults(res.results || []);
+      setSearchPagination(res.pagination || null);
+      setSelectedIndexes([]);
+      setCustomWebsites({});
       setFeedback(res.message);
     },
     onError: (err: Error) => setErrorMsg(err.message),
@@ -225,6 +301,7 @@ export default function DiscoveryPage() {
                       ["url", "Batch URLs"],
                       ["csv", "CSV Upload"],
                       ["manual", "Single Company"],
+                      ["sec_edgar", "SEC EDGAR (Free)"],
                       ["apollo", "Apollo Search"],
                     ] as const
                   ).map(([key, label]) => (
@@ -340,34 +417,154 @@ export default function DiscoveryPage() {
                 </div>
               )}
 
-              {activeTab === "apollo" && (
+              {(activeTab === "apollo" || activeTab === "sec_edgar") && (
                 <div className="space-y-3">
-                  <div>
-                    <label className="mb-1 block text-xs font-medium">Keywords (comma-separated)</label>
-                    <Input value={apolloKeywords} onChange={(e) => setApolloKeywords(e.target.value)} />
+                  <div className="grid gap-3 sm:grid-cols-3">
+                    <div className="sm:col-span-2">
+                      <label className="mb-1 block text-xs font-medium">Keywords (comma-separated)</label>
+                      <Input value={searchKeywords} onChange={(e) => setSearchKeywords(e.target.value)} />
+                    </div>
+                    {activeTab === "apollo" && (
+                      <div>
+                        <label className="mb-1 block text-xs font-medium">Domain filter (optional)</label>
+                        <Input placeholder="example.com" value={searchDomain} onChange={(e) => setSearchDomain(e.target.value)} />
+                      </div>
+                    )}
                   </div>
-                  <Button onClick={() => apolloSearchMutation.mutate()} disabled={apolloSearchMutation.isPending}>
-                    <Search className="h-4 w-4" />
-                    {apolloSearchMutation.isPending ? "Querying Apollo..." : "Search via Apollo API"}
-                  </Button>
-                  {apolloResults.length > 0 && (
+                  <div className="flex flex-wrap items-center gap-3">
+                    {activeTab === "apollo" && (
+                      <Select className="w-40" value={searchEmployeeRange} onChange={(e) => setSearchEmployeeRange(e.target.value)}>
+                        <option value="">Any company size</option>
+                        <option value="1,50">1–50</option>
+                        <option value="51,200">51–200</option>
+                        <option value="201,500">201–500</option>
+                        <option value="501,1000">501–1,000</option>
+                        <option value="1001,5000">1,001–5,000</option>
+                        <option value="5001,100000">5,000+</option>
+                      </Select>
+                    )}
+                    <Button
+                      onClick={() => externalSearchMutation.mutate({ source: activeTab, targetPage: 1 })}
+                      disabled={externalSearchMutation.isPending}
+                    >
+                      <Search className="h-4 w-4" />
+                      {externalSearchMutation.isPending
+                        ? "Searching..."
+                        : activeTab === "sec_edgar"
+                          ? "Search SEC 10-K Filers (Free)"
+                          : "Search via Apollo API"}
+                    </Button>
+                    {selectedIndexes.length > 0 && (
+                      <Button
+                        variant="outline"
+                        onClick={() => bulkImportMutation.mutate(searchSource)}
+                        disabled={bulkImportMutation.isPending}
+                      >
+                        Import Selected ({selectedIndexes.length})
+                      </Button>
+                    )}
+                  </div>
+                  {activeTab === "sec_edgar" && (
+                    <p className="text-[11px] text-muted-foreground">
+                      Uses the official free US SEC EDGAR filings API (zero API key required). SEC filings rarely list corporate websites, so enter a verified URL before importing rows labeled &quot;needs website&quot;.
+                    </p>
+                  )}
+                  {externalResults.length > 0 && (
                     <div className="space-y-2 rounded-md border border-border p-3">
-                      <p className="text-xs font-medium">Apollo Results ({apolloResults.length})</p>
-                      {apolloResults.map((org, idx) => (
-                        <div key={idx} className="flex items-center justify-between text-xs">
-                          <span>
-                            {String(org.name)} ({String(org.website)})
-                          </span>
+                      <div className="flex items-center justify-between text-xs">
+                        <span className="font-medium">
+                          {searchSource === "sec_edgar" ? "SEC EDGAR" : "Apollo"} Results ({externalResults.length}
+                          {searchPagination?.total_entries ? ` of ${searchPagination.total_entries}` : ""})
+                        </span>
+                        <div className="flex items-center gap-2">
                           <Button
                             size="sm"
-                            variant={org.already_imported ? "secondary" : "outline"}
-                            disabled={Boolean(org.already_imported) || apolloImportMutation.isPending}
-                            onClick={() => apolloImportMutation.mutate(org)}
+                            variant="outline"
+                            disabled={searchPage <= 1 || externalSearchMutation.isPending}
+                            onClick={() => externalSearchMutation.mutate({ source: searchSource, targetPage: searchPage - 1 })}
                           >
-                            {org.already_imported ? "Imported" : "Import"}
+                            Prev
+                          </Button>
+                          <span className="text-[11px] text-muted-foreground">Page {searchPage}</span>
+                          <Button
+                            size="sm"
+                            variant="outline"
+                            disabled={
+                              externalSearchMutation.isPending ||
+                              (searchPagination?.total_pages != null && searchPage >= searchPagination.total_pages)
+                            }
+                            onClick={() => externalSearchMutation.mutate({ source: searchSource, targetPage: searchPage + 1 })}
+                          >
+                            Next
                           </Button>
                         </div>
-                      ))}
+                      </div>
+                      <div className="divide-y divide-border/70">
+                        {externalResults.map((org, idx) => {
+                          const hasSite = Boolean(org.website || customWebsites[idx]);
+                          return (
+                            <div key={idx} className="flex flex-wrap items-center justify-between gap-2 py-2 text-xs">
+                              <div className="flex items-start gap-2">
+                                <input
+                                  type="checkbox"
+                                  className="mt-0.5"
+                                  disabled={Boolean(org.already_imported)}
+                                  checked={selectedIndexes.includes(idx)}
+                                  onChange={(e) =>
+                                    setSelectedIndexes((prev) =>
+                                      e.target.checked ? [...prev, idx] : prev.filter((i) => i !== idx)
+                                    )
+                                  }
+                                />
+                                <div>
+                                  <div className="font-medium">
+                                    {String(org.name)}
+                                    {org.already_imported ? (
+                                      <Badge className="ml-2" tone="outline">
+                                        Duplicate
+                                      </Badge>
+                                    ) : null}
+                                  </div>
+                                  <div className="text-[11px] text-muted-foreground">
+                                    {org.location ? `${String(org.location)} · ` : ""}
+                                    {org.sub_industry ? `${String(org.sub_industry)} · ` : ""}
+                                    {typeof org.employee_count === "number" ? `${org.employee_count} employees · ` : ""}
+                                    {org.website ? String(org.website) : "Needs verified website URL"}
+                                    {org.filing_url ? (
+                                      <a
+                                        href={String(org.filing_url)}
+                                        target="_blank"
+                                        rel="noreferrer"
+                                        className="ml-2 text-primary underline"
+                                      >
+                                        SEC Filing
+                                      </a>
+                                    ) : null}
+                                  </div>
+                                  {!org.website && !org.already_imported && (
+                                    <Input
+                                      className="mt-1 h-7 w-64 text-[11px]"
+                                      placeholder="https://verified-company-site.com"
+                                      value={customWebsites[idx] || ""}
+                                      onChange={(e) =>
+                                        setCustomWebsites((prev) => ({ ...prev, [idx]: e.target.value }))
+                                      }
+                                    />
+                                  )}
+                                </div>
+                              </div>
+                              <Button
+                                size="sm"
+                                variant={org.already_imported ? "secondary" : "outline"}
+                                disabled={Boolean(org.already_imported) || !hasSite || externalImportOne.isPending}
+                                onClick={() => externalImportOne.mutate({ org, idx, src: searchSource })}
+                              >
+                                {org.already_imported ? "Imported" : "Import"}
+                              </Button>
+                            </div>
+                          );
+                        })}
+                      </div>
                     </div>
                   )}
                 </div>

@@ -5,13 +5,13 @@ import uuid
 from datetime import datetime, timezone
 from typing import List, Optional
 
-from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.deps import AuthContext, get_current_context, require_roles
 from app.core.url_safety import validate_public_http_url
-from app.db.session import AsyncSessionLocal, get_db
+from app.db.session import get_db
 from app.models.company import Company, Evidence, OperationalSignal, ResearchJob
 from app.schemas.company import (
     EvidenceResponse,
@@ -20,42 +20,16 @@ from app.schemas.company import (
     ResearchJobResponse,
 )
 from app.services.events import emit_lifecycle_event
+from app.services.job_worker import enqueue_research_job
 from app.services.research import analyze_sentences_for_signals, run_company_research
 from app.services.scoring import recalculate_lead_score
 
 router = APIRouter(tags=["Research & Evidence"])
 
 
-async def _run_research_bg(team_id: uuid.UUID, company_id: uuid.UUID, actor_id: uuid.UUID, job_id: uuid.UUID) -> None:
-    async with AsyncSessionLocal() as session:
-        job = await run_company_research(
-            db=session,
-            team_id=team_id,
-            company_id=company_id,
-            actor_user_id=actor_id,
-            job_id=job_id,
-        )
-        await emit_lifecycle_event(
-            db=session,
-            team_id=team_id,
-            event_name="company_research_completed",
-            entity_type="company",
-            entity_id=str(company_id),
-            payload={
-                "company_id": str(company_id),
-                "job_id": str(job.id),
-                "status": job.status,
-                "signals_found": job.signals_found,
-            },
-            actor_user_id=actor_id,
-        )
-        await session.commit()
-
-
 @router.post("/research/companies/{company_id}/run", response_model=ResearchJobResponse)
 async def trigger_company_research(
     company_id: uuid.UUID,
-    background_tasks: BackgroundTasks,
     sync: bool = Query(default=False, description="Run synchronously when true (useful in tests/CLI)"),
     ctx: AuthContext = Depends(require_roles(["admin", "growth_lead", "sdr"])),
     db: AsyncSession = Depends(get_db),
@@ -67,18 +41,22 @@ async def trigger_company_research(
     if company is None:
         raise HTTPException(status_code=404, detail="Company not found")
 
-    job = ResearchJob(
-        team_id=ctx.team.id,
-        company_id=company.id,
-        triggered_by=ctx.user.id,
-        status="queued",
-    )
-    db.add(job)
-    company.research_status = "running" if sync else "queued"
-    await db.commit()
-    await db.refresh(job)
-
     if sync:
+        job = ResearchJob(
+            team_id=ctx.team.id,
+            company_id=company.id,
+            triggered_by=ctx.user.id,
+            status="running",
+            attempts=1,
+            max_attempts=3,
+            progress_pct=0,
+            current_step="Running synchronously",
+        )
+        db.add(job)
+        company.research_status = "running"
+        await db.commit()
+        await db.refresh(job)
+
         job = await run_company_research(
             db=db,
             team_id=ctx.team.id,
@@ -99,7 +77,76 @@ async def trigger_company_research(
         await db.refresh(job)
         return job
 
-    background_tasks.add_task(_run_research_bg, ctx.team.id, company.id, ctx.user.id, job.id)
+    # Durable DB-backed job queue (deduplicates active queued/running job per company)
+    job, _created = await enqueue_research_job(
+        db=db,
+        team_id=ctx.team.id,
+        company=company,
+        actor_user_id=ctx.user.id,
+    )
+    await db.commit()
+    await db.refresh(job)
+    return job
+
+
+@router.post("/research/jobs/{job_id}/cancel", response_model=ResearchJobResponse)
+async def cancel_research_job(
+    job_id: uuid.UUID,
+    ctx: AuthContext = Depends(require_roles(["admin", "growth_lead", "sdr"])),
+    db: AsyncSession = Depends(get_db),
+):
+    job = (
+        await db.execute(select(ResearchJob).where(ResearchJob.id == job_id, ResearchJob.team_id == ctx.team.id))
+    ).scalar_one_or_none()
+    if job is None:
+        raise HTTPException(status_code=404, detail="Research job not found")
+    if job.status in {"completed", "failed", "cancelled"}:
+        raise HTTPException(status_code=409, detail=f"Job is already {job.status}")
+    job.cancelled_at = datetime.now(timezone.utc)
+    if job.status == "queued":
+        job.status = "cancelled"
+        job.current_step = "Cancelled by user"
+        job.completed_at = datetime.now(timezone.utc)
+        comp = (
+            await db.execute(select(Company).where(Company.id == job.company_id, Company.team_id == ctx.team.id))
+        ).scalar_one_or_none()
+        if comp is not None and comp.research_status == "queued":
+            comp.research_status = "pending"
+    else:
+        job.current_step = "Cancelling..."
+    await db.commit()
+    await db.refresh(job)
+    return job
+
+
+@router.post("/research/jobs/{job_id}/retry", response_model=ResearchJobResponse)
+async def retry_research_job(
+    job_id: uuid.UUID,
+    ctx: AuthContext = Depends(require_roles(["admin", "growth_lead", "sdr"])),
+    db: AsyncSession = Depends(get_db),
+):
+    job = (
+        await db.execute(select(ResearchJob).where(ResearchJob.id == job_id, ResearchJob.team_id == ctx.team.id))
+    ).scalar_one_or_none()
+    if job is None:
+        raise HTTPException(status_code=404, detail="Research job not found")
+    if job.status not in {"failed", "cancelled"}:
+        raise HTTPException(status_code=409, detail=f"Only failed or cancelled jobs can be retried (currently {job.status})")
+    job.status = "queued"
+    job.attempts = 0
+    job.progress_pct = 0
+    job.error_message = None
+    job.next_retry_at = None
+    job.cancelled_at = None
+    job.completed_at = None
+    job.current_step = "Queued for retry"
+    comp = (
+        await db.execute(select(Company).where(Company.id == job.company_id, Company.team_id == ctx.team.id))
+    ).scalar_one_or_none()
+    if comp is not None:
+        comp.research_status = "queued"
+    await db.commit()
+    await db.refresh(job)
     return job
 
 
@@ -182,6 +229,7 @@ async def add_manual_evidence(
             observed_fact=payload.observed_fact,
             excerpt=payload.excerpt,
             extraction_method="manual_entry",
+            verification_status="verified",
             content_hash=content_hash,
             observed_at=now,
         )

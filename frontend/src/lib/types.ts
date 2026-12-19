@@ -44,7 +44,7 @@ export interface Company {
   discovered_at: string;
   lead_id?: string | null;
   lead_score?: number | null;
-  priority?: "high" | "medium" | "low" | null;
+  priority?: "high" | "medium" | "low" | "unqualified" | null;
   pipeline_stage?: string | null;
 }
 
@@ -52,10 +52,12 @@ export interface Evidence {
   id: string;
   company_id: string;
   source_url: string;
+  page_title?: string | null;
   page_type: string;
   observed_fact: string;
   excerpt: string;
   extraction_method: string;
+  verification_status?: string;
   observed_at: string;
 }
 
@@ -78,6 +80,12 @@ export interface ResearchJob {
   id: string;
   company_id: string;
   status: string;
+  attempts?: number;
+  max_attempts?: number;
+  progress_pct?: number;
+  current_step?: string | null;
+  next_retry_at?: string | null;
+  cancelled_at?: string | null;
   pages_crawled: number;
   evidence_found: number;
   signals_found: number;
@@ -104,13 +112,14 @@ export interface Lead {
   research_status: string;
   pipeline_stage: string;
   current_score: number;
-  priority: "high" | "medium" | "low";
+  priority: "high" | "medium" | "low" | "unqualified";
   is_human_approved: boolean;
   is_manual_override: boolean;
   override_reason?: string | null;
   disqualification_reason?: string | null;
-  score_breakdown: Record<string, { points: number; max: number; reason: string } | string[]>;
+  score_breakdown: Record<string, { points?: number; max?: number; penalty?: number; count?: number; reason?: string } | string[] | number>;
   missing_evidence: string[];
+  negative_evidence?: Array<{ phrase?: string; category?: string; reason?: string; penalty?: number; excerpt?: string; source_url?: string }>;
   signal_count: number;
   evidence_count: number;
   primary_contact_name?: string | null;
@@ -133,7 +142,9 @@ export interface Contact {
   verification_status: string;
   collected_at: string;
   relevance: string;
+  relevance_rationale?: string | null;
   associated_workflow?: string | null;
+  apollo_person_id?: string | null;
   hubspot_contact_id?: string | null;
 }
 

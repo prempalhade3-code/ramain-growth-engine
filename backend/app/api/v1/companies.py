@@ -3,18 +3,20 @@
 import uuid
 from typing import List, Optional
 
-from fastapi import APIRouter, BackgroundTasks, Depends, File, HTTPException, Query, UploadFile, status
+from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile, status
 from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.deps import AuthContext, get_current_context, require_roles
-from app.db.session import AsyncSessionLocal, get_db
+from app.db.session import get_db
 from app.integrations.apollo.adapter import ApolloAdapter
+from app.integrations.sec_edgar.adapter import SecEdgarAdapter
 from app.models.company import Company, CompanySource, Evidence, OperationalSignal, ResearchJob
 from app.models.crm import Lead
 from app.models.system import Integration, IntegrationSyncLog
 from app.schemas.common import MessageResponse, PaginatedResponse
 from app.schemas.company import (
+    BulkCompanyImportRequest,
     CompanyCreate,
     CompanyDetailResponse,
     CompanyResponse,
@@ -26,15 +28,9 @@ from app.schemas.company import (
 from datetime import datetime, timezone
 from app.services.discovery import import_companies_from_csv, normalize_website_and_domain, upsert_company
 from app.services.events import emit_lifecycle_event
-from app.services.research import run_company_research
+from app.services.job_worker import enqueue_research_job
 
 router = APIRouter(tags=["Companies & Discovery"])
-
-
-async def _background_research_task(team_id: uuid.UUID, company_id: uuid.UUID, actor_id: uuid.UUID) -> None:
-    async with AsyncSessionLocal() as session:
-        await run_company_research(db=session, team_id=team_id, company_id=company_id, actor_user_id=actor_id)
-        await session.commit()
 
 
 def _to_company_response(company: Company, lead: Optional[Lead] = None) -> CompanyResponse:
@@ -276,10 +272,66 @@ async def delete_company(
     return MessageResponse(message=f"Deleted company '{company.name}'")
 
 
+@router.post("/companies/bulk-import", response_model=ImportSummaryResponse)
+async def bulk_import_companies(
+    payload: BulkCompanyImportRequest,
+    ctx: AuthContext = Depends(require_roles(["admin", "growth_lead", "sdr"])),
+    db: AsyncSession = Depends(get_db),
+):
+    imported_ids: List[uuid.UUID] = []
+    duplicates: List[str] = []
+    errors: List[str] = []
+
+    for item in payload.items:
+        try:
+            company, created = await upsert_company(
+                db=db,
+                team_id=ctx.team.id,
+                name=item.name,
+                website=item.website,
+                industry=item.industry or "Insurance",
+                sub_industry=item.sub_industry,
+                country=item.country or "United States",
+                location=item.location,
+                description=item.description,
+                employee_count=item.employee_count,
+                size_band=item.size_band,
+                discovery_source=item.discovery_source,
+                source_url=item.source_url,
+                apollo_org_id=item.apollo_org_id,
+            )
+            if created:
+                imported_ids.append(company.id)
+                await emit_lifecycle_event(
+                    db=db,
+                    team_id=ctx.team.id,
+                    event_name="company_imported",
+                    entity_type="company",
+                    entity_id=str(company.id),
+                    payload={"company_id": str(company.id), "domain": company.domain, "source": item.discovery_source},
+                    actor_user_id=ctx.user.id,
+                )
+                if payload.trigger_research:
+                    await enqueue_research_job(db=db, team_id=ctx.team.id, company=company, actor_user_id=ctx.user.id)
+            else:
+                duplicates.append(company.domain)
+        except ValueError as exc:
+            errors.append(f"{item.name} ({item.website}): {exc}")
+
+    await db.commit()
+    return ImportSummaryResponse(
+        imported_count=len(imported_ids),
+        duplicate_count=len(duplicates),
+        error_count=len(errors),
+        imported_company_ids=imported_ids,
+        duplicates=duplicates,
+        errors=errors,
+    )
+
+
 @router.post("/discovery/import-urls", response_model=ImportSummaryResponse)
 async def import_company_urls(
     payload: UrlBatchImportRequest,
-    background_tasks: BackgroundTasks,
     ctx: AuthContext = Depends(require_roles(["admin", "growth_lead", "sdr"])),
     db: AsyncSession = Depends(get_db),
 ):
@@ -309,16 +361,14 @@ async def import_company_urls(
                     payload={"company_id": str(company.id), "domain": company.domain},
                     actor_user_id=ctx.user.id,
                 )
+                if payload.trigger_research:
+                    await enqueue_research_job(db=db, team_id=ctx.team.id, company=company, actor_user_id=ctx.user.id)
             else:
                 duplicates.append(company.domain)
         except ValueError as exc:
             errors.append(f"{item.url}: {exc}")
 
     await db.commit()
-
-    if payload.trigger_research:
-        for cid in imported_ids:
-            background_tasks.add_task(_background_research_task, ctx.team.id, cid, ctx.user.id)
 
     return ImportSummaryResponse(
         imported_count=len(imported_ids),
@@ -368,7 +418,52 @@ async def discovery_search(
     ctx: AuthContext = Depends(get_current_context),
     db: AsyncSession = Depends(get_db),
 ):
-    """Search either internal discovered companies or connected Apollo API (if permitted)."""
+    """Search internal database, free SEC EDGAR public filings, or connected Apollo API."""
+    if payload.source == "sec_edgar":
+        sec = SecEdgarAdapter()
+        res = await sec.search_companies(payload.model_dump())
+        db.add(
+            IntegrationSyncLog(
+                team_id=ctx.team.id,
+                provider="sec_edgar",
+                operation="search_companies",
+                status="success" if res.ok else "error",
+                records_processed=len(res.data or []) if isinstance(res.data, list) else 0,
+                credits_consumed=0,
+                error_message=None if res.ok else res.message,
+            )
+        )
+        await db.commit()
+        if not res.ok:
+            raise HTTPException(status_code=502, detail=res.message)
+
+        existing_domains = set(
+            (
+                await db.execute(
+                    select(Company.domain).where(Company.team_id == ctx.team.id, Company.is_deleted.is_(False))
+                )
+            ).scalars().all()
+        )
+        existing_names = {
+            n.lower()
+            for n in (
+                await db.execute(
+                    select(Company.name).where(Company.team_id == ctx.team.id, Company.is_deleted.is_(False))
+                )
+            ).scalars().all()
+        }
+        annotated = [
+            {
+                **item,
+                "already_imported": bool(
+                    (item.get("domain") and item.get("domain") in existing_domains)
+                    or str(item.get("name") or "").lower() in existing_names
+                ),
+            }
+            for item in (res.data or [])
+        ]
+        return {"source": "sec_edgar", "results": annotated, "pagination": res.details, "message": res.message}
+
     if payload.source == "apollo":
         int_res = await db.execute(
             select(Integration).where(Integration.team_id == ctx.team.id, Integration.provider == "apollo")
@@ -393,7 +488,12 @@ async def discovery_search(
         if apollo_cfg:
             apollo_cfg.credits_used_today += res.credits_consumed
             if res.ok:
+                apollo_cfg.status = "verified"
                 apollo_cfg.last_sync_at = datetime.now(timezone.utc)
+                apollo_cfg.last_error = None
+            else:
+                apollo_cfg.status = "blocked" if res.details.get("blocked") else "error"
+                apollo_cfg.last_error = res.message
             db.add(
                 IntegrationSyncLog(
                     team_id=ctx.team.id,

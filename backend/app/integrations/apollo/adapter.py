@@ -26,6 +26,22 @@ SIZE_BAND_MAP: Dict[str, str] = {
 }
 
 
+def _extract_rate_limits(headers: Any) -> Dict[str, Any]:
+    out: Dict[str, Any] = {}
+    for key in (
+        "x-rate-limit-limit",
+        "x-rate-limit-minute",
+        "x-rate-limit-remaining",
+        "x-minute-usage",
+        "x-hourly-usage",
+        "retry-after",
+    ):
+        val = headers.get(key) if headers is not None else None
+        if val is not None:
+            out[key] = val
+    return out
+
+
 class ApolloAdapter(BaseIntegrationAdapter):
     provider_name = "apollo"
 
@@ -66,12 +82,14 @@ class ApolloAdapter(BaseIntegrationAdapter):
                     ok=True,
                     message="Connected to Apollo API.",
                     data=body,
+                    details={"rate_limits": _extract_rate_limits(resp.headers)},
                 )
             if resp.status_code in {401, 403}:
                 return AdapterResult(
                     ok=False,
                     error_code=str(resp.status_code),
                     message="Apollo rejected the API key or your current Apollo plan restricts API access.",
+                    details={"blocked": True, "rate_limits": _extract_rate_limits(resp.headers)},
                 )
             return AdapterResult(
                 ok=False,
@@ -92,6 +110,9 @@ class ApolloAdapter(BaseIntegrationAdapter):
             "per_page": per_page,
         }
         keywords = list(query.get("keywords") or [])
+        for extra in (query.get("business_categories") or []):
+            if str(extra).strip() and str(extra).lower() not in {k.lower() for k in keywords}:
+                keywords.append(str(extra).strip())
         if query.get("industry"):
             # Include industry term in keyword tags if not already present (tag IDs differ per Apollo taxonomy)
             ind_kw = str(query["industry"]).lower()
@@ -101,7 +122,25 @@ class ApolloAdapter(BaseIntegrationAdapter):
             payload["q_organization_keyword_tags"] = keywords
         if query.get("country"):
             payload["organization_locations"] = [query["country"]]
-        if query.get("size_band") and query["size_band"] in SIZE_BAND_MAP:
+        if query.get("domain"):
+            clean_dom = (
+                str(query["domain"])
+                .strip()
+                .lower()
+                .removeprefix("https://")
+                .removeprefix("http://")
+                .removeprefix("www.")
+                .split("/")[0]
+            )
+            if clean_dom:
+                payload["q_organization_domains"] = clean_dom
+        if query.get("employee_range"):
+            raw_range = str(query["employee_range"]).strip()
+            if "," in raw_range:
+                payload["organization_num_employees_ranges"] = [raw_range]
+            elif raw_range in SIZE_BAND_MAP:
+                payload["organization_num_employees_ranges"] = [SIZE_BAND_MAP[raw_range]]
+        elif query.get("size_band") and query["size_band"] in SIZE_BAND_MAP:
             payload["organization_num_employees_ranges"] = [SIZE_BAND_MAP[query["size_band"]]]
         if query.get("organization_name"):
             payload["q_organization_name"] = query["organization_name"]
@@ -113,18 +152,28 @@ class ApolloAdapter(BaseIntegrationAdapter):
                 headers=self._headers(),
                 json_body=payload,
             )
-            if resp.status_code in {402, 403}:
+            rate_limits = _extract_rate_limits(resp.headers)
+            if resp.status_code in {401, 402, 403}:
                 return AdapterResult(
                     ok=False,
-                    unsupported=True,
+                    unsupported=resp.status_code in {402, 403},
                     error_code=str(resp.status_code),
-                    message="Your Apollo plan does not permit mixed_companies/search via API. Use CSV export from Apollo UI instead.",
+                    message="Your Apollo plan or key does not permit mixed_companies/search via API. Use SEC EDGAR or CSV export instead.",
+                    details={"blocked": True, "rate_limits": rate_limits},
+                )
+            if resp.status_code == 429:
+                return AdapterResult(
+                    ok=False,
+                    error_code="429",
+                    message="Apollo rate limit exceeded. Wait before retrying.",
+                    details={"rate_limits": rate_limits},
                 )
             if resp.status_code != 200:
                 return AdapterResult(
                     ok=False,
                     error_code=str(resp.status_code),
                     message=f"Apollo company search error (HTTP {resp.status_code}).",
+                    details={"rate_limits": rate_limits},
                 )
 
             body = resp.json()
@@ -158,6 +207,7 @@ class ApolloAdapter(BaseIntegrationAdapter):
                     "per_page": pagination.get("per_page", per_page),
                     "total_entries": pagination.get("total_entries", len(normalized)),
                     "total_pages": pagination.get("total_pages", 1),
+                    "rate_limits": rate_limits,
                 },
             )
         except Exception as exc:
@@ -186,18 +236,21 @@ class ApolloAdapter(BaseIntegrationAdapter):
                 headers=self._headers(),
                 json_body=payload,
             )
-            if resp.status_code in {402, 403}:
+            rate_limits = _extract_rate_limits(resp.headers)
+            if resp.status_code in {401, 402, 403}:
                 return AdapterResult(
                     ok=False,
-                    unsupported=True,
+                    unsupported=resp.status_code in {402, 403},
                     error_code=str(resp.status_code),
                     message="Apollo people search API is restricted on your current plan. Add contacts manually or via CSV.",
+                    details={"blocked": True, "rate_limits": rate_limits},
                 )
             if resp.status_code != 200:
                 return AdapterResult(
                     ok=False,
                     error_code=str(resp.status_code),
                     message=f"Apollo people search returned HTTP {resp.status_code}.",
+                    details={"rate_limits": rate_limits},
                 )
 
             people = resp.json().get("people") or []
@@ -229,6 +282,7 @@ class ApolloAdapter(BaseIntegrationAdapter):
                 message=f"Retrieved {len(contacts)} decision-makers from Apollo api_search (0 credits; run selective reveal for verified emails).",
                 data=contacts,
                 credits_consumed=0,
+                details={"rate_limits": rate_limits},
             )
         except Exception as exc:
             return AdapterResult(ok=False, message=f"Apollo contact search failed: {exc}")
@@ -247,18 +301,21 @@ class ApolloAdapter(BaseIntegrationAdapter):
                 headers=self._headers(),
                 json_body={"details": [{"id": pid} for pid in clean_ids], "reveal_personal_emails": False},
             )
-            if resp.status_code in {402, 403}:
+            rate_limits = _extract_rate_limits(resp.headers)
+            if resp.status_code in {401, 402, 403}:
                 return AdapterResult(
                     ok=False,
-                    unsupported=True,
+                    unsupported=resp.status_code in {402, 403},
                     error_code=str(resp.status_code),
                     message="Apollo bulk_match reveal requires sufficient credits or a higher API plan.",
+                    details={"blocked": True, "rate_limits": rate_limits},
                 )
             if resp.status_code != 200:
                 return AdapterResult(
                     ok=False,
                     error_code=str(resp.status_code),
                     message=f"Apollo bulk_match returned HTTP {resp.status_code}.",
+                    details={"rate_limits": rate_limits},
                 )
             matches = resp.json().get("matches") or []
             return AdapterResult(
@@ -266,6 +323,7 @@ class ApolloAdapter(BaseIntegrationAdapter):
                 message=f"Revealed {len(matches)} contact(s) via Apollo bulk_match.",
                 data=matches,
                 credits_consumed=len(matches),
+                details={"rate_limits": rate_limits},
             )
         except Exception as exc:
             return AdapterResult(ok=False, message=f"Apollo bulk_match failed: {exc}")

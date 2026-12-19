@@ -105,7 +105,15 @@ class BaseIntegrationAdapter(ABC):
                         params=params,
                     )
                     if resp.status_code in {429, 500, 502, 503, 504} and attempt < max_retries:
-                        await asyncio.sleep(0.5 * (2**attempt))
+                        delay = 0.5 * (2**attempt)
+                        if resp.status_code == 429:
+                            retry_after = resp.headers.get("retry-after")
+                            if retry_after:
+                                try:
+                                    delay = min(max(float(retry_after), 0.1), 5.0)
+                                except ValueError:
+                                    pass
+                        await asyncio.sleep(delay)
                         continue
                     return resp
                 except httpx.HTTPError as exc:

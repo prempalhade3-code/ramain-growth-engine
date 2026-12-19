@@ -92,7 +92,13 @@ class ResearchJob(Base, UUIDTimestampMixin):
     triggered_by: Mapped[Optional[uuid.UUID]] = mapped_column(
         Uuid(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
     )
-    status: Mapped[str] = mapped_column(String(40), default="queued", nullable=False, index=True)  # queued | running | completed | failed
+    status: Mapped[str] = mapped_column(String(40), default="queued", nullable=False, index=True)  # queued | running | completed | failed | cancelled
+    attempts: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    max_attempts: Mapped[int] = mapped_column(Integer, default=3, nullable=False)
+    progress_pct: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    current_step: Mapped[Optional[str]] = mapped_column(String(120), nullable=True)
+    next_retry_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    cancelled_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
     pages_crawled: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     evidence_found: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     signals_found: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
@@ -119,10 +125,12 @@ class Evidence(Base, UUIDTimestampMixin):
         Uuid(as_uuid=True), ForeignKey("research_jobs.id", ondelete="SET NULL"), nullable=True
     )
     source_url: Mapped[str] = mapped_column(String(1000), nullable=False)
+    page_title: Mapped[Optional[str]] = mapped_column(String(300), nullable=True)
     page_type: Mapped[str] = mapped_column(String(64), default="general", nullable=False)  # homepage | about | services | careers | case_study | docs | manual
     observed_fact: Mapped[str] = mapped_column(Text, nullable=False)
     excerpt: Mapped[str] = mapped_column(Text, nullable=False)
     extraction_method: Mapped[str] = mapped_column(String(64), default="http_bs4", nullable=False)
+    verification_status: Mapped[str] = mapped_column(String(40), default="observed", nullable=False)  # observed | verified | rejected
     content_hash: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
     observed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
 

@@ -1,5 +1,6 @@
 """FastAPI application entrypoint for RamAIn Growth Engine."""
 
+import asyncio
 from contextlib import asynccontextmanager
 
 from fastapi import Depends, FastAPI, Request
@@ -14,6 +15,7 @@ from app.core.rate_limit import enforce_api_rate_limit
 from app.db.base import Base
 from app.db.session import AsyncSessionLocal, engine
 import app.models  # noqa: F401
+from app.services.job_worker import run_worker_loop
 
 settings = get_settings()
 setup_logging("DEBUG" if settings.debug else "INFO")
@@ -27,8 +29,18 @@ async def lifespan(_: FastAPI):
     if settings.is_sqlite:
         async with engine.begin() as conn:
             await conn.run_sync(Base.metadata.create_all)
+    stop_event = asyncio.Event()
+    worker_task = None
+    if settings.enable_research_worker:
+        worker_task = asyncio.create_task(run_worker_loop(stop_event))
     logger.info("RamAIn Growth Engine backend started")
     yield
+    if worker_task is not None:
+        stop_event.set()
+        try:
+            await asyncio.wait_for(worker_task, timeout=5.0)
+        except (asyncio.TimeoutError, asyncio.CancelledError):
+            worker_task.cancel()
     await engine.dispose()
 
 

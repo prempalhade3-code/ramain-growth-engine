@@ -305,7 +305,15 @@ export default function OutreachPage() {
                         <div className="font-semibold text-indigo-900">Evidence cited:</div>
                         {activeDraft.evidence_used.map((ev, i) => (
                           <div key={i} className="text-[11px] text-indigo-800">
-                            • [{ev.page_type}] &ldquo;{ev.excerpt}&rdquo; ({ev.source_url})
+                            • [{ev.page_type}] &ldquo;{ev.excerpt}&rdquo;{" "}
+                            <a
+                              href={ev.source_url}
+                              target="_blank"
+                              rel="noreferrer"
+                              className="underline hover:text-indigo-950"
+                            >
+                              {ev.source_url}
+                            </a>
                           </div>
                         ))}
                       </div>

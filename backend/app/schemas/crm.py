@@ -19,6 +19,7 @@ class ContactCreate(BaseModel):
         pattern="^(unverified|source_verified|user_verified|bounced)$",
     )
     relevance: str = Field(default="primary", pattern="^(primary|secondary|influencer)$")
+    relevance_rationale: Optional[str] = None
     associated_workflow: Optional[str] = None
 
 
@@ -46,7 +47,9 @@ class ContactResponse(BaseModel):
     verification_status: str
     collected_at: datetime
     relevance: str
+    relevance_rationale: Optional[str] = None
     associated_workflow: Optional[str] = None
+    apollo_person_id: Optional[str] = None
     hubspot_contact_id: Optional[str] = None
 
     model_config = {"from_attributes": True}
@@ -81,6 +84,7 @@ class LeadResponse(BaseModel):
     disqualification_reason: Optional[str] = None
     score_breakdown: Dict[str, Any]
     missing_evidence: List[str]
+    negative_evidence: List[Dict[str, Any]] = []
     signal_count: int = 0
     evidence_count: int = 0
     primary_contact_name: Optional[str] = None

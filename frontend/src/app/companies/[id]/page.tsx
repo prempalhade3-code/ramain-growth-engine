@@ -5,7 +5,7 @@ import Link from "next/link";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { ArrowLeft, CheckCircle2, ExternalLink, Mail, Play, Plus, RefreshCw, ShieldAlert } from "lucide-react";
 import { apiFetch } from "@/lib/api";
-import type { CompanyDetail } from "@/lib/types";
+import type { CompanyDetail, Contact, PaginatedResponse } from "@/lib/types";
 import { AppShell } from "@/components/layout/app-shell";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -16,6 +16,7 @@ interface ScoreHistoryItem {
   id: string;
   total_score: number;
   priority: string;
+  breakdown?: Record<string, { points?: number; max?: number; penalty?: number; count?: number; reason?: string } | number | string[]>;
   is_override: boolean;
   override_reason?: string | null;
   scored_at: string;
@@ -64,6 +65,11 @@ export default function CompanyDetailPage({ params }: { params: Promise<{ id: st
   const { data: tasks } = useQuery({
     queryKey: ["tasks", id],
     queryFn: () => apiFetch<TaskItem[]>(`/tasks?company_id=${id}`),
+  });
+
+  const { data: companyContacts } = useQuery({
+    queryKey: ["company-contacts", id],
+    queryFn: () => apiFetch<PaginatedResponse<Contact>>(`/contacts?company_id=${id}&page_size=25`),
   });
 
   const runResearch = useMutation({
@@ -243,7 +249,13 @@ export default function CompanyDetailPage({ params }: { params: Promise<{ id: st
                 <div className="mt-2">
                   <Badge
                     tone={
-                      company.priority === "high" ? "success" : company.priority === "medium" ? "warning" : "outline"
+                      company.priority === "high"
+                        ? "success"
+                        : company.priority === "medium"
+                          ? "warning"
+                          : company.priority === "unqualified"
+                            ? "danger"
+                            : "outline"
                     }
                   >
                     {(company.priority || "low").toUpperCase()} PRIORITY
@@ -266,10 +278,16 @@ export default function CompanyDetailPage({ params }: { params: Promise<{ id: st
                 ) : (
                   company.evidence.map((ev) => (
                     <div key={ev.id} className="rounded-md border border-border p-3 text-xs">
-                      <div className="flex items-center justify-between gap-2">
-                        <Badge tone="outline">{ev.page_type}</Badge>
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex items-center gap-1.5">
+                          <Badge tone="outline">{ev.page_type}</Badge>
+                          <Badge tone={ev.verification_status === "verified" ? "success" : "info"}>
+                            {ev.verification_status || "observed"}
+                          </Badge>
+                          <Badge tone="outline">{ev.extraction_method}</Badge>
+                        </div>
                         <a href={ev.source_url} target="_blank" rel="noreferrer" className="truncate text-[11px] text-primary hover:underline">
-                          {ev.source_url}
+                          {ev.page_title || ev.source_url}
                         </a>
                       </div>
                       <p className="mt-2 font-medium text-foreground">{ev.observed_fact}</p>
@@ -323,6 +341,53 @@ export default function CompanyDetailPage({ params }: { params: Promise<{ id: st
               </CardContent>
             </Card>
           </div>
+
+          {/* Negative Evidence Warning (if detected) */}
+          {(() => {
+            const latestNeg = scoreHistory?.[0]?.breakdown?.negative_evidence as { penalty?: number; count?: number; reason?: string } | undefined;
+            if (!latestNeg || !latestNeg.count) return null;
+            return (
+              <div className="rounded-md border border-rose-200 bg-rose-50 px-4 py-3 text-xs text-rose-800">
+                <span className="font-semibold">Negative Fit Indicators ({latestNeg.penalty} pts): </span>
+                {latestNeg.reason}
+              </div>
+            );
+          })()}
+
+          {/* Identified Decision-Makers */}
+          <Card>
+            <CardHeader>
+              <CardTitle>Identified Decision-Makers ({companyContacts?.total ?? 0})</CardTitle>
+              <CardDescription>Workflow-linked buyers with source verification and relevance rationale</CardDescription>
+            </CardHeader>
+            <CardContent className="space-y-2 text-xs">
+              {!companyContacts || companyContacts.items.length === 0 ? (
+                <p className="text-muted-foreground">No contacts recorded for this company yet. Add or search via Contacts.</p>
+              ) : (
+                companyContacts.items.map((c) => (
+                  <div key={c.id} className="rounded-md border border-border p-2.5">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="font-semibold">
+                        {c.full_name} · <span className="font-normal text-muted-foreground">{c.job_title}</span>
+                      </span>
+                      <div className="flex gap-1.5">
+                        <Badge tone="outline">{c.data_source}</Badge>
+                        <Badge tone={c.verification_status === "source_verified" || c.verification_status === "user_verified" ? "success" : "warning"}>
+                          {c.verification_status}
+                        </Badge>
+                      </div>
+                    </div>
+                    {c.relevance_rationale && (
+                      <p className="mt-1 text-[11px] text-muted-foreground">
+                        <span className="font-medium text-foreground">Why relevant:</span> {c.relevance_rationale}
+                      </p>
+                    )}
+                    {c.email && <div className="mt-1 text-[11px] text-primary">{c.email}</div>}
+                  </div>
+                ))
+              )}
+            </CardContent>
+          </Card>
 
           {/* Notes, Tasks, and Score History */}
           <div className="grid gap-4 lg:grid-cols-3">

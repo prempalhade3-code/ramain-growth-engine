@@ -188,7 +188,8 @@ async def bootstrap_team_defaults(db: AsyncSession, team_id: uuid.UUID) -> None:
                     team_id=team_id,
                     provider=provider,
                     is_enabled=has_cred,
-                    status="connected" if has_cred else "disconnected",
+                    # Env var presence means "configured" — never claim "connected" until live test succeeds.
+                    status="configured" if has_cred else "not_configured",
                     capabilities=capabilities,
                     daily_credit_limit=limit,
                     config={"configured_via_env": has_cred},

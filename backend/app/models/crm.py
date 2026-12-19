@@ -40,6 +40,7 @@ class Contact(Base, UUIDTimestampMixin):
     )  # unverified | source_verified | user_verified | bounced
     collected_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     relevance: Mapped[str] = mapped_column(String(40), default="primary", nullable=False)  # primary | secondary | influencer
+    relevance_rationale: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     associated_workflow: Mapped[Optional[str]] = mapped_column(String(200), nullable=True)
     apollo_person_id: Mapped[Optional[str]] = mapped_column(String(120), nullable=True)
     hubspot_contact_id: Mapped[Optional[str]] = mapped_column(String(120), nullable=True)
@@ -71,6 +72,7 @@ class Lead(Base, UUIDTimestampMixin):
     disqualification_reason: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     score_breakdown: Mapped[Dict[str, Any]] = mapped_column(JSON, default=dict, nullable=False)
     missing_evidence: Mapped[List[str]] = mapped_column(JSON, default=list, nullable=False)
+    negative_evidence: Mapped[List[Dict[str, Any]]] = mapped_column(JSON, default=list, nullable=False)
     last_contacted_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
     next_follow_up_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
     is_deleted: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)

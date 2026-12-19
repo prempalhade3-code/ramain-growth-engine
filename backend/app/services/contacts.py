@@ -67,6 +67,73 @@ def recommend_target_titles(industry: str, signals: List[OperationalSignal]) -> 
     return WORKFLOW_TITLE_MAP["default"]
 
 
+def compute_relevance_rationale(
+    job_title: str,
+    industry: str = "",
+    signals: Optional[List[OperationalSignal]] = None,
+) -> tuple[str, Optional[str]]:
+    """Explain why a contact is relevant to detected workflows (never assume senior title alone = buyer)."""
+    low = (job_title or "").lower()
+    signal_cats = {s.signal_category for s in (signals or [])}
+    ind_low = (industry or "").lower()
+
+    if any(k in low for k in ("claims", "head of claims", "vp claims")):
+        if "document_heavy_processes" in signal_cats or "insurance" in ind_low:
+            return (
+                "Direct owner of claims intake/processing queues aligned with document & portal automation.",
+                "Claims processing & intake automation",
+            )
+        return (
+            "Claims leadership role; verify claims handling involves repetitive multi-system workflows.",
+            "Claims operations",
+        )
+    if any(k in low for k in ("underwriting", "policy admin")):
+        return (
+            "Owns submission intake, loss-run handling, and broker-to-carrier portal workflows.",
+            "Underwriting submission & policy admin",
+        )
+    if any(k in low for k in ("accounts payable", "ap ", "controller", "finance")):
+        if "document_heavy_processes" in signal_cats or "repetitive_manual_workflows" in signal_cats:
+            return (
+                "Finance/AP owner linked to detected invoice, reconciliation, or document-heavy signals.",
+                "Supplier invoice & AP reconciliation",
+            )
+        return (
+            "Finance leader; confirm manual AP/reconciliation volume before treating as primary buyer.",
+            "Finance & AP operations",
+        )
+    if any(k in low for k in ("automation", "transformation", "rpa", "process excellence")):
+        return (
+            "Direct mandate to automate repetitive back-office operations without replacing legacy systems.",
+            "Cross-system UI automation",
+        )
+    if any(k in low for k in ("coo", "chief operating", "vp of operations", "vice president of operations", "head of operations", "director of operations", "business operations", "insurance operations", "loan operations", "commercial operations", "revenue cycle")):
+        if signal_cats:
+            cats = ", ".join(sorted(signal_cats)).replace("_", " ")
+            return (
+                f"Operations owner directly impacted by detected public signal(s): {cats}.",
+                "Core operational workflow automation",
+            )
+        return (
+            "Operations executive in target ICP industry; operational pain point not yet verified publicly.",
+            "General operations (unverified signal)",
+        )
+    if any(k in low for k in ("cio", "chief information", "cto", "chief technology")):
+        return (
+            "Technical evaluator for UI/computer-use agents operating legacy software safely alongside existing IT.",
+            "Legacy system interoperability",
+        )
+    if any(k in low for k in ("ceo", "chief executive", "founder")):
+        return (
+            "Executive sponsor for mid-market firms, not always the day-to-day workflow owner—pair with Ops/Claims/AP lead.",
+            "Executive sponsorship",
+        )
+    return (
+        "Title does not directly map to core operations, claims, underwriting, AP, or automation buying authority.",
+        None,
+    )
+
+
 async def create_contact_for_company(
     db: AsyncSession,
     team_id: uuid.UUID,
@@ -78,6 +145,7 @@ async def create_contact_for_company(
     data_source: str = "manual",
     verification_status: str = "unverified",
     relevance: str = "primary",
+    relevance_rationale: Optional[str] = None,
     associated_workflow: Optional[str] = None,
     apollo_person_id: Optional[str] = None,
     actor_user_id: Optional[uuid.UUID] = None,
@@ -86,6 +154,26 @@ async def create_contact_for_company(
     clean_name = full_name.strip()
     clean_title = job_title.strip()
     clean_email = email.strip().lower() if email else None
+
+    if not relevance_rationale or not associated_workflow:
+        comp = (
+            await db.execute(select(Company).where(Company.id == company_id, Company.team_id == team_id))
+        ).scalar_one_or_none()
+        sigs = (
+            await db.execute(
+                select(OperationalSignal).where(
+                    OperationalSignal.company_id == company_id,
+                    OperationalSignal.team_id == team_id,
+                )
+            )
+        ).scalars().all()
+        computed_rationale, computed_wf = compute_relevance_rationale(
+            clean_title,
+            industry=comp.industry if comp else "",
+            signals=list(sigs),
+        )
+        relevance_rationale = relevance_rationale or computed_rationale
+        associated_workflow = associated_workflow or computed_wf
 
     if clean_email:
         existing = await db.execute(
@@ -124,6 +212,7 @@ async def create_contact_for_company(
         verification_status=verification_status,
         collected_at=datetime.now(timezone.utc),
         relevance=relevance,
+        relevance_rationale=relevance_rationale,
         associated_workflow=associated_workflow,
         apollo_person_id=apollo_person_id,
     )
