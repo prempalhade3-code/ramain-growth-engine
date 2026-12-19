@@ -29,6 +29,8 @@ frontend/test-results/
 backend/.env
 frontend/.env.local
 
-# OS & Editor
+# OS, DB data, caches & Editor
+.pgdata/
+*.tsbuildinfo
 .DS_Store
 *.log

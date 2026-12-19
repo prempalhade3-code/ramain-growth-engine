@@ -67,6 +67,20 @@ class Settings(BaseSettings):
     posthog_api_key: str = ""
     posthog_host: str = "https://us.i.posthog.com"
 
+    # Authorized Email & Calendar Providers
+    email_provider: str = "none"  # none | mock | gmail | smtp
+    email_from_address: str = "growth@ramain.ai"
+    email_from_name: str = "RamAIn Growth Team"
+    gmail_oauth_client_id: str = ""
+    gmail_oauth_client_secret: str = ""
+    gmail_oauth_refresh_token: str = ""
+    smtp_host: str = ""
+    smtp_port: int = 587
+    smtp_username: str = ""
+    smtp_password: str = ""
+    smtp_use_tls: bool = True
+    calendar_provider: str = "manual"  # manual | google_calendar
+
     # Research crawler & durable worker
     research_user_agent: str = "RamAInGrowthResearchBot/1.0 (+https://ramain.ai/research-bot)"
     research_request_timeout_seconds: int = 12
@@ -76,6 +90,14 @@ class Settings(BaseSettings):
     playwright_chromium_executable_path: str = ""
     enable_research_worker: bool = True
     research_worker_poll_seconds: int = 2
+
+    # Optional multi-source web search providers (paid/free-tier APIs; disabled safely when unset)
+    brave_search_api_key: str = ""
+    google_cse_api_key: str = ""
+    google_cse_cx: str = ""
+    research_enable_web_search: bool = True
+    research_max_search_queries: int = 6
+    research_max_results_per_query: int = 5
 
     # SEC EDGAR (free official US public company filings API; requires descriptive User-Agent)
     sec_edgar_user_agent: str = "RamAInGrowthEngine research@ramain.ai"
